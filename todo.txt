@@ -1,0 +1,39 @@
+Telegram Backup App TODO Status
+Date: 2026-02-25
+
+[x] Flutter project scaffolded (Android + iOS)
+[x] Core domain models created (AuthState, BackupCandidate, UploadJob, BackupSettings)
+[x] SQLite queue + dedupe + retry/backoff implemented
+[x] Media scanner for photos/videos + SHA-256 hashing implemented
+[x] Constraint checks implemented (Wi-Fi / charging)
+[x] App controller + UI screens implemented (consent, auth, settings, queue/actions)
+[x] Background scheduling hooks added via Workmanager
+[x] Platform permissions and plist/manifest updates added
+[x] Analyze and tests passing
+
+[x] Replace Telegram stub bridge with real TDLib-backed auth/session/upload
+[x] Wire TDLib login state machine (phone -> code -> password if needed)
+[x] Implement upload to Saved Messages via TDLib sendMessage APIs
+[x] Persist/recover TDLib session via secure/local storage paths
+[x] Update README with real TDLib setup + runtime notes
+
+Notes:
+- Telegram integration now runs through `libtdjson` in Dart (`TdlibTelegramGateway`).
+- Android native stub handlers were removed; default Flutter `MainActivity`/`AppDelegate` restored.
+- Android build requires `GITHUB_ACTOR` and `GITHUB_TOKEN` for libtdjson GitHub Packages access.
+
+Telegram-Grade Restore (Cloud Truth + Exact Reconcile)
+Date: 2026-02-28
+
+[x] Define `MediaFingerprint` model and `ReconcileMode` enum
+[x] Add caption metadata format `backup_v=2;meta=<base64url(json)>`
+[x] Add caption encoder/decoder parser utilities
+[x] Update upload flow to include fingerprint metadata in Telegram caption
+[x] Extend Telegram history listing to parse caption fingerprints
+[x] Implement exact reconcile pipeline (`reconcileFromTelegramV2`)
+[x] Keep optional legacy fallback mode (`exactThenLegacyFallback`)
+[x] Add queue upsert path `reconcileSucceededExact`
+[x] Add first-login/reinstall restore prompt UX (`Restore status now` / `Later`)
+[x] Keep manual `Reconcile` action and improve result reporting
+[x] Add parser/fingerprint unit tests
+[x] Add rollout/migration notes to README

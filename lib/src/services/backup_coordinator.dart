@@ -1,0 +1,465 @@
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:photo_manager/photo_manager.dart';
+
+import '../domain/models.dart';
+import '../media/backup_scanner.dart';
+import '../queue/upload_queue.dart';
+import '../storage/settings_store.dart';
+import '../telegram/telegram_gateway.dart';
+import 'constraint_checker.dart';
+
+class ScanEnqueueResult {
+  const ScanEnqueueResult({required this.scanned, required this.enqueued});
+
+  final int scanned;
+  final int enqueued;
+}
+
+class ProcessQueueResult {
+  const ProcessQueueResult({
+    required this.processed,
+    required this.succeeded,
+    required this.failed,
+    required this.pausedForConstraints,
+  });
+
+  final int processed;
+  final int succeeded;
+  final int failed;
+  final bool pausedForConstraints;
+}
+
+class ReconcileResult {
+  const ReconcileResult({
+    required this.remoteDocuments,
+    required this.localScanned,
+    required this.exactMatched,
+    required this.legacyMatched,
+    required this.unmatchedRemote,
+    required this.collisions,
+    required this.reconciled,
+  });
+
+  final int remoteDocuments;
+  final int localScanned;
+  final int exactMatched;
+  final int legacyMatched;
+  final int unmatchedRemote;
+  final int collisions;
+  final int reconciled;
+}
+
+class BackupCoordinator {
+  BackupCoordinator({
+    required TelegramClientGateway telegramGateway,
+    required BackupScanner backupScanner,
+    required UploadQueue uploadQueue,
+    required BackupSettingsStore settingsStore,
+    required DeviceConstraintChecker constraintChecker,
+    void Function(String)? onLog,
+  }) : _telegramGateway = telegramGateway,
+       _backupScanner = backupScanner,
+       _uploadQueue = uploadQueue,
+       _settingsStore = settingsStore,
+       _constraintChecker = constraintChecker,
+       _onLog = onLog;
+
+  final TelegramClientGateway _telegramGateway;
+  final BackupScanner _backupScanner;
+  final UploadQueue _uploadQueue;
+  final BackupSettingsStore _settingsStore;
+  final DeviceConstraintChecker _constraintChecker;
+  void Function(String)? _onLog;
+
+  void setLogger(void Function(String)? logger) => _onLog = logger;
+
+  void _log(String message) => _onLog?.call(message);
+
+  static const int regularMaxBytes = 2 * 1024 * 1024 * 1024;
+  static const int premiumMaxBytes = 4 * 1024 * 1024 * 1024;
+
+  Future<ScanEnqueueResult> scanAndEnqueue() async {
+    final BackupSettings settings = await _settingsStore.loadSettings();
+    final DateTime checkpoint = await _settingsStore.loadCheckpoint();
+
+    _log('Starting scan since ${checkpoint.toIso8601String()}');
+    
+    // Check permission first
+    final PermissionState permissionState = await PhotoManager.requestPermissionExtend();
+    if (!permissionState.isAuth) {
+      _log('Permission denied: $permissionState');
+      throw BackupPermissionException(
+        'Photo library permission is required for backup.',
+      );
+    }
+    
+    int scanned = 0;
+    final List<BackupCandidate> candidates = <BackupCandidate>[];
+    
+    _log('Scanning media library...');
+    
+    await for (final BackupCandidate candidate in _backupScanner.scanSince(
+      checkpoint,
+      settings,
+    )) {
+      scanned += 1;
+      candidates.add(candidate);
+      if (scanned % 50 == 0) {
+        _log('Scanned $scanned items...');
+      }
+    }
+
+    _log('Scanned $scanned items total');
+    
+    if (candidates.isEmpty) {
+      _log('No new items to backup');
+      await _settingsStore.saveCheckpoint(DateTime.now());
+      return ScanEnqueueResult(scanned: 0, enqueued: 0);
+    }
+    
+    _log('Enqueueing ${candidates.length} candidates...');
+    final int enqueued = await _uploadQueue.enqueue(candidates);
+    _log('Enqueued $enqueued new jobs');
+    await _settingsStore.saveCheckpoint(DateTime.now());
+
+    return ScanEnqueueResult(scanned: scanned, enqueued: enqueued);
+  }
+
+  Future<ProcessQueueResult> processQueue({
+    bool ignoreConstraints = false,
+    int maxJobs = 6,
+  }) async {
+    final AuthState authState = await _telegramGateway.getAuthState();
+    if (!authState.isAuthorized) {
+      _log('Process aborted: not authorized');
+      await _uploadQueue.pauseAll('auth_required');
+      return const ProcessQueueResult(
+        processed: 0,
+        succeeded: 0,
+        failed: 0,
+        pausedForConstraints: false,
+      );
+    }
+
+    final BackupSettings settings = await _settingsStore.loadSettings();
+    if (!ignoreConstraints) {
+      final bool passes = await _constraintChecker.passes(settings);
+      if (!passes) {
+        _log('Process paused: constraints (WiFi/Charging) not met');
+        await _uploadQueue.pauseAll('constraints_not_met');
+        return const ProcessQueueResult(
+          processed: 0,
+          succeeded: 0,
+          failed: 0,
+          pausedForConstraints: true,
+        );
+      }
+      await _uploadQueue.resetPausedToQueue();
+    }
+
+    int processed = 0;
+    int succeeded = 0;
+    int failed = 0;
+
+    final bool isPremium = await _telegramGateway.isPremium() ?? false;
+    final int maxBytes = isPremium ? premiumMaxBytes : regularMaxBytes;
+
+    for (int i = 0; i < maxJobs; i++) {
+      final UploadJob? job = await _uploadQueue.claimNextJob();
+      if (job == null) {
+        break;
+      }
+
+      processed += 1;
+      await _uploadQueue.markUploading(job.id);
+
+      final File file = File(job.uri);
+      if (!file.existsSync()) {
+        failed += 1;
+        await _uploadQueue.markFailed(
+          job: job,
+          errorCode: 'file_missing',
+          retryable: false,
+        );
+        continue;
+      }
+
+      if (job.sizeBytes > maxBytes) {
+        failed += 1;
+        await _uploadQueue.markFailed(
+          job: job,
+          errorCode: isPremium ? 'file_over_4gb' : 'file_over_2gb_non_premium',
+          retryable: false,
+        );
+        continue;
+      }
+
+      try {
+        _log('Uploading job ${job.id} (${job.uri})');
+        final MediaFingerprint? fingerprint = job.sha256.trim().isEmpty
+            ? null
+            : MediaFingerprint(
+                localId: job.localId,
+                sha256: job.sha256,
+                sizeBytes: job.sizeBytes,
+                createdAtMs: job.createdAt.millisecondsSinceEpoch,
+                mediaType: job.mediaType,
+              );
+        final TelegramUploadResult uploadResult = await _telegramGateway
+            .uploadToSavedMessages(
+              localPath: job.uri,
+              mediaType: job.mediaType,
+              fingerprint: fingerprint,
+            );
+
+        succeeded += 1;
+        _log('Job ${job.id} succeeded');
+        await _uploadQueue.markSucceeded(
+          jobId: job.id,
+          remoteChatId: uploadResult.remoteChatId,
+          remoteMessageId: uploadResult.remoteMessageId,
+        );
+      } on TelegramGatewayException catch (error) {
+        failed += 1;
+        _log('Job ${job.id} failed: ${error.code} - ${error.message}');
+        await _uploadQueue.markFailed(
+          job: job,
+          errorCode: error.code,
+          retryable: error.retryable,
+        );
+      } catch (e) {
+        failed += 1;
+        _log('Job ${job.id} failed with unknown error: $e');
+        await _uploadQueue.markFailed(job: job, errorCode: 'unknown');
+      }
+    }
+
+    return ProcessQueueResult(
+      processed: processed,
+      succeeded: succeeded,
+      failed: failed,
+      pausedForConstraints: false,
+    );
+  }
+
+  Future<void> clearLocalMetadata() async {
+    await _uploadQueue.clearMetadata();
+    await _settingsStore.clear();
+  }
+
+  Future<ReconcileResult> reconcileFromTelegram({
+    int maxRemoteMessages = 2000,
+    int maxLocalAssets = 2000,
+  }) {
+    return reconcileFromTelegramV2(
+      maxRemoteMessages: maxRemoteMessages,
+      maxLocalAssets: maxLocalAssets,
+      mode: ReconcileMode.exactThenLegacyFallback,
+    );
+  }
+
+  Future<ReconcileResult> reconcileFromTelegramV2({
+    int maxRemoteMessages = 2000,
+    int maxLocalAssets = 2000,
+    ReconcileMode mode = ReconcileMode.exactThenLegacyFallback,
+  }) async {
+    final AuthState authState = await _telegramGateway.getAuthState();
+    if (!authState.isAuthorized) {
+      throw TelegramGatewayException(
+        'unauthorized',
+        'Login required before reconciliation.',
+      );
+    }
+
+    final List<TelegramSavedMessageDocument> remoteDocs = await _telegramGateway
+        .listSavedMessageDocuments(
+          limit: maxRemoteMessages,
+          includeLegacy: mode == ReconcileMode.exactThenLegacyFallback,
+        );
+    if (remoteDocs.isEmpty) {
+      return const ReconcileResult(
+        remoteDocuments: 0,
+        localScanned: 0,
+        exactMatched: 0,
+        legacyMatched: 0,
+        unmatchedRemote: 0,
+        collisions: 0,
+        reconciled: 0,
+      );
+    }
+
+    final Map<String, List<TelegramSavedMessageDocument>> remoteExactByKey =
+        <String, List<TelegramSavedMessageDocument>>{};
+    final List<TelegramSavedMessageDocument> legacyRemoteDocs =
+        <TelegramSavedMessageDocument>[];
+
+    for (final TelegramSavedMessageDocument doc in remoteDocs) {
+      if (doc.fingerprint != null) {
+        final String key = _exactKey(
+          sha256: doc.fingerprint!.sha256,
+          sizeBytes: doc.fingerprint!.sizeBytes,
+          mediaType: doc.fingerprint!.mediaType,
+        );
+        remoteExactByKey
+            .putIfAbsent(key, () => <TelegramSavedMessageDocument>[])
+            .add(doc);
+      } else if (mode == ReconcileMode.exactThenLegacyFallback) {
+        legacyRemoteDocs.add(doc);
+      }
+    }
+
+    final BackupSettings allMediaSettings = const BackupSettings(
+      wifiOnly: true,
+      requireCharging: true,
+      autoBackupEnabled: false,
+      includeVideos: true,
+      includePhotos: true,
+      consentAccepted: true,
+    );
+
+    int localScanned = 0;
+    int exactMatched = 0;
+    int legacyMatched = 0;
+    int collisions = 0;
+
+    final Map<String, BackupCandidate> localExactByKey =
+        <String, BackupCandidate>{};
+    final Map<String, List<BackupCandidate>> localLegacyByKey =
+        <String, List<BackupCandidate>>{};
+
+    await for (final BackupCandidate candidate in _backupScanner.scanSince(
+      DateTime.fromMillisecondsSinceEpoch(0),
+      allMediaSettings,
+    )) {
+      if (localScanned >= maxLocalAssets) {
+        break;
+      }
+
+      localScanned += 1;
+      final String exactKey = _exactKey(
+        sha256: candidate.sha256,
+        sizeBytes: candidate.sizeBytes,
+        mediaType: candidate.mediaType,
+      );
+      if (localExactByKey.containsKey(exactKey)) {
+        collisions += 1;
+        continue;
+      }
+      localExactByKey[exactKey] = candidate;
+
+      if (mode == ReconcileMode.exactThenLegacyFallback) {
+        final String legacyKey = _legacyKey(
+          fileName: p.basename(candidate.uri),
+          sizeBytes: candidate.sizeBytes,
+          mediaType: candidate.mediaType,
+        );
+        localLegacyByKey
+            .putIfAbsent(legacyKey, () => <BackupCandidate>[])
+            .add(candidate);
+      }
+    }
+
+    final List<ReconciledBackup> reconciled = <ReconciledBackup>[];
+    final Set<String> usedLocalIds = <String>{};
+
+    for (final List<TelegramSavedMessageDocument> docs in remoteExactByKey.values) {
+      for (final TelegramSavedMessageDocument remote in docs) {
+        final MediaFingerprint fp = remote.fingerprint!;
+        final String key = _exactKey(
+          sha256: fp.sha256,
+          sizeBytes: fp.sizeBytes,
+          mediaType: fp.mediaType,
+        );
+        final BackupCandidate? local = localExactByKey[key];
+        if (local == null || usedLocalIds.contains(local.localId)) {
+          continue;
+        }
+        usedLocalIds.add(local.localId);
+        exactMatched += 1;
+        reconciled.add(
+          ReconciledBackup(
+            localId: local.localId,
+            uri: local.uri,
+            mediaType: local.mediaType,
+            sizeBytes: local.sizeBytes,
+            createdAt: local.createdAt,
+            sha256: local.sha256,
+            remoteChatId: remote.remoteChatId,
+            remoteMessageId: remote.remoteMessageId,
+          ),
+        );
+      }
+    }
+
+    if (mode == ReconcileMode.exactThenLegacyFallback) {
+      for (final TelegramSavedMessageDocument remote in legacyRemoteDocs) {
+        final String key = _legacyKey(
+          fileName: remote.fileName,
+          sizeBytes: remote.sizeBytes,
+          mediaType: remote.mediaType,
+        );
+        final List<BackupCandidate>? candidates = localLegacyByKey[key];
+        if (candidates == null || candidates.isEmpty) {
+          continue;
+        }
+
+        BackupCandidate? selected;
+        for (final BackupCandidate candidate in candidates) {
+          if (!usedLocalIds.contains(candidate.localId)) {
+            selected = candidate;
+            break;
+          }
+        }
+        if (selected == null) {
+          continue;
+        }
+        usedLocalIds.add(selected.localId);
+        legacyMatched += 1;
+        reconciled.add(
+          ReconciledBackup(
+            localId: selected.localId,
+            uri: selected.uri,
+            mediaType: selected.mediaType,
+            sizeBytes: selected.sizeBytes,
+            createdAt: selected.createdAt,
+            sha256: selected.sha256,
+            remoteChatId: remote.remoteChatId,
+            remoteMessageId: remote.remoteMessageId,
+          ),
+        );
+      }
+    }
+
+    final int reconciledCount = await _uploadQueue.reconcileSucceededExact(
+      reconciled,
+    );
+    final int unmatchedRemote = remoteDocs.length - exactMatched - legacyMatched;
+    return ReconcileResult(
+      remoteDocuments: remoteDocs.length,
+      localScanned: localScanned,
+      exactMatched: exactMatched,
+      legacyMatched: legacyMatched,
+      unmatchedRemote: unmatchedRemote < 0 ? 0 : unmatchedRemote,
+      collisions: collisions,
+      reconciled: reconciledCount,
+    );
+  }
+
+  String _legacyKey({
+    required String fileName,
+    required int sizeBytes,
+    required MediaType mediaType,
+  }) {
+    return '${fileName.toLowerCase()}|$sizeBytes|${mediaType.value}';
+  }
+
+  String _exactKey({
+    required String sha256,
+    required int sizeBytes,
+    required MediaType mediaType,
+  }) {
+    return '${sha256.toLowerCase()}|$sizeBytes|${mediaType.value}';
+  }
+}
