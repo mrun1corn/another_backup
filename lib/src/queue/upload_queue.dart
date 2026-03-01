@@ -9,6 +9,7 @@ import 'local_database.dart';
 
 class UploadQueue {
   UploadQueue(this._database, {Uuid? uuid}) : _uuid = uuid ?? const Uuid();
+  static const int _statusQueryChunkSize = 300;
 
   final LocalDatabase _database;
   final Uuid _uuid;
@@ -80,6 +81,85 @@ class UploadQueue {
 
   Future<int> enqueueSingle(BackupCandidate item) async {
     return enqueue(<BackupCandidate>[item]);
+  }
+
+  Future<bool> likelyExists({
+    required String localId,
+    required int sizeBytes,
+    required DateTime createdAt,
+  }) async {
+    final Database db = await _database.instance;
+    final List<Map<String, Object?>> rows = await db.rawQuery(
+      '''
+      SELECT id FROM upload_jobs
+      WHERE local_id = ?
+         OR (size_bytes = ? AND created_at_ms = ?)
+      LIMIT 1;
+      ''',
+      <Object?>[
+        localId,
+        sizeBytes,
+        createdAt.millisecondsSinceEpoch,
+      ],
+    );
+    return rows.isNotEmpty;
+  }
+
+  Future<Map<String, JobStatus>> getStatusesForLocalIds(
+    List<String> localIds,
+  ) async {
+    if (localIds.isEmpty) {
+      return <String, JobStatus>{};
+    }
+
+    final Database db = await _database.instance;
+    final Map<String, ({JobStatus status, int updatedAtMs})> latest =
+        <String, ({JobStatus status, int updatedAtMs})>{};
+
+    for (int i = 0; i < localIds.length; i += _statusQueryChunkSize) {
+      final List<String> chunk = localIds.sublist(
+        i,
+        i + _statusQueryChunkSize > localIds.length
+            ? localIds.length
+            : i + _statusQueryChunkSize,
+      );
+      final String placeholders = List<String>.filled(chunk.length, '?').join(',');
+      final List<Map<String, Object?>> rows = await db.rawQuery(
+        '''
+        SELECT local_id, status, updated_at_ms
+        FROM upload_jobs
+        WHERE local_id IN ($placeholders);
+        ''',
+        chunk.cast<Object?>(),
+      );
+
+      for (final Map<String, Object?> row in rows) {
+        final String? localId = row['local_id'] as String?;
+        final String? statusValue = row['status'] as String?;
+        final int? updatedAtMs = row['updated_at_ms'] as int?;
+        if (localId == null || statusValue == null || updatedAtMs == null) {
+          continue;
+        }
+
+        final JobStatus status;
+        try {
+          status = JobStatusX.fromValue(statusValue);
+        } catch (_) {
+          continue;
+        }
+
+        final ({JobStatus status, int updatedAtMs})? existing = latest[localId];
+        if (existing == null || updatedAtMs > existing.updatedAtMs) {
+          latest[localId] = (status: status, updatedAtMs: updatedAtMs);
+        }
+      }
+    }
+
+    return <String, JobStatus>{
+      for (final MapEntry<String, ({JobStatus status, int updatedAtMs})> e
+          in latest.entries)
+        e.key: e.value.status,
+    };
   }
 
   Future<UploadJob?> claimNextJob() async {

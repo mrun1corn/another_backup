@@ -18,7 +18,7 @@ void main() {
       final MediaFingerprint? decoded = parseBackupCaption(caption);
 
       expect(decoded, isNotNull);
-      expect(decoded!.localId, fingerprint.localId);
+      expect(decoded!.localId, '');
       expect(decoded.sha256, fingerprint.sha256);
       expect(decoded.sizeBytes, fingerprint.sizeBytes);
       expect(decoded.createdAtMs, fingerprint.createdAtMs);

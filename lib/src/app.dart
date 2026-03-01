@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'bootstrap.dart';
@@ -15,7 +17,7 @@ class BackupApp extends StatelessWidget {
     final AppController controller = AppController(services);
 
     return MaterialApp(
-      title: 'Telegram Backup',
+      title: 'Another Backup',
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0088CC)),
         useMaterial3: true,
@@ -69,12 +71,25 @@ class _BootstrapPage extends StatefulWidget {
 }
 
 class _BootstrapPageState extends State<_BootstrapPage> {
-  late final Future<void> _initFuture;
+  Object? _initError;
 
   @override
   void initState() {
     super.initState();
-    _initFuture = widget.controller.initialize();
+    unawaited(_initializeController());
+  }
+
+  Future<void> _initializeController() async {
+    try {
+      await widget.controller.initialize();
+    } catch (error) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _initError = error;
+      });
+    }
   }
 
   @override
@@ -85,17 +100,29 @@ class _BootstrapPageState extends State<_BootstrapPage> {
 
   @override
   Widget build(BuildContext context) {
-    return FutureBuilder<void>(
-      future: _initFuture,
-      builder: (BuildContext context, AsyncSnapshot<void> snapshot) {
-        if (snapshot.connectionState != ConnectionState.done) {
-          return const Scaffold(
-            body: Center(child: CircularProgressIndicator()),
-          );
-        }
-
-        return HomePage(controller: widget.controller);
-      },
+    return Stack(
+      children: <Widget>[
+        HomePage(controller: widget.controller),
+        if (_initError != null)
+          Positioned(
+            left: 12,
+            right: 12,
+            bottom: 12,
+            child: Material(
+              borderRadius: BorderRadius.circular(12),
+              color: Theme.of(context).colorScheme.errorContainer,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  'Startup error: $_initError',
+                  style: TextStyle(
+                    color: Theme.of(context).colorScheme.onErrorContainer,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 }

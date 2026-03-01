@@ -16,15 +16,20 @@ class BackupPermissionException implements Exception {
 }
 
 abstract class BackupScanner {
-  Stream<BackupCandidate> scanSince(DateTime since, BackupSettings settings);
+  Stream<BackupCandidate> scanSince(
+    DateTime since,
+    BackupSettings settings, {
+    bool includeHashes = true,
+  });
 }
 
 class PhotoManagerBackupScanner implements BackupScanner {
   @override
   Stream<BackupCandidate> scanSince(
     DateTime since,
-    BackupSettings settings,
-  ) async* {
+    BackupSettings settings, {
+    bool includeHashes = true,
+  }) async* {
     final PermissionState permissionState =
         await PhotoManager.requestPermissionExtend();
 
@@ -39,7 +44,17 @@ class PhotoManagerBackupScanner implements BackupScanner {
       hasAll: true,
     );
 
-    for (final AssetPathEntity path in paths) {
+    // Prefer scanning the unified "All/Recent" path once.
+    // Scanning every album can duplicate the same assets many times.
+    final AssetPathEntity? allPath = paths.cast<AssetPathEntity?>().firstWhere(
+      (AssetPathEntity? path) => path?.isAll == true,
+      orElse: () => null,
+    );
+    final List<AssetPathEntity> pathsToScan = allPath == null
+        ? paths
+        : <AssetPathEntity>[allPath];
+
+    for (final AssetPathEntity path in pathsToScan) {
       int page = 0;
       while (true) {
         final List<AssetEntity> assets = await path.getAssetListPaged(
@@ -51,10 +66,12 @@ class PhotoManagerBackupScanner implements BackupScanner {
           break;
         }
 
+        bool foundAssetAtOrAfterCheckpoint = false;
         for (final AssetEntity asset in assets) {
           if (asset.createDateTime.isBefore(since)) {
             continue;
           }
+          foundAssetAtOrAfterCheckpoint = true;
 
           final MediaType? mediaType = _resolveMediaType(asset, settings);
           if (mediaType == null) {
@@ -67,7 +84,7 @@ class PhotoManagerBackupScanner implements BackupScanner {
           }
 
           final int sizeBytes = await file.length();
-          final String checksum = await _sha256File(file);
+          final String checksum = includeHashes ? await _sha256File(file) : '';
 
           yield BackupCandidate(
             localId: asset.id,
@@ -77,6 +94,13 @@ class PhotoManagerBackupScanner implements BackupScanner {
             createdAt: asset.createDateTime,
             sha256: checksum,
           );
+        }
+
+        // photo_manager returns paged assets in descending creation time.
+        // Once a page contains nothing newer than the checkpoint, later pages
+        // will be older and can be skipped.
+        if (!foundAssetAtOrAfterCheckpoint) {
+          break;
         }
 
         page += 1;

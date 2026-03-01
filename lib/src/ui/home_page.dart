@@ -116,7 +116,7 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Photo Backup'),
+        title: const Text('Another Backup'),
         actions: <Widget>[
           IconButton(
             icon: Icon(

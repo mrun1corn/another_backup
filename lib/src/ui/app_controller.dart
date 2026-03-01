@@ -39,6 +39,8 @@ class AppController extends ChangeNotifier {
   int _assetPage = 0;
   bool _hasMoreAssets = true;
   bool _loadingMoreAssets = false;
+  Timer? _statusRefreshDebounce;
+  int _statusRefreshGeneration = 0;
 
   bool _loading = false;
   String? _statusMessage;
@@ -120,7 +122,8 @@ class AppController extends ChangeNotifier {
         UploadJobState state,
       ) {
         _jobState = state;
-        _updateStatusMapping(state.jobs);
+        _scheduleVisibleStatusRefresh();
+        _maybeUpdateLiveProgress(state);
         notifyListeners();
       });
       await _services.uploadQueue.initialize();
@@ -134,7 +137,7 @@ class AppController extends ChangeNotifier {
 
       if (_settings.consentAccepted && _authState.isAuthorized) {
         log('Auto-scanning for new media...');
-        await _performBackupNow(setLoading: false);
+        unawaited(_performBackupNow(setLoading: false));
       }
 
       _setUiStatus(UiStatusKind.info, 'Ready', notifyNow: false);
@@ -155,8 +158,14 @@ class AppController extends ChangeNotifier {
 
     _setLoading(true);
     try {
-      _authState = await _services.telegramGateway.startLogin(phoneNumber.trim());
-      _setUiStatus(UiStatusKind.info, 'Verification code sent.', notifyNow: false);
+      _authState = await _services.telegramGateway.startLogin(
+        phoneNumber.trim(),
+      );
+      _setUiStatus(
+        UiStatusKind.info,
+        'Verification code sent.',
+        notifyNow: false,
+      );
     } on TelegramGatewayException catch (error) {
       _setUiStatus(UiStatusKind.error, error.message, notifyNow: false);
     } finally {
@@ -231,6 +240,11 @@ class AppController extends ChangeNotifier {
   Future<void> scanAndEnqueueNow() async {
     _setLoading(true);
     try {
+      _setUiStatus(
+        UiStatusKind.info,
+        'Scanning media library...',
+        notifyNow: false,
+      );
       final ScanEnqueueResult result = await _services.backupCoordinator
           .scanAndEnqueue();
       _setUiStatus(
@@ -281,21 +295,53 @@ class AppController extends ChangeNotifier {
     }
     try {
       log('Starting backup...');
+      _setUiStatus(
+        UiStatusKind.info,
+        'Scanning media library...',
+        notifyNow: false,
+      );
       final ScanEnqueueResult scanResult = await _services.backupCoordinator
           .scanAndEnqueue();
-      final ProcessQueueResult processResult = await _services.backupCoordinator
-          .processQueue(ignoreConstraints: true);
       _setUiStatus(
-        processResult.failed > 0 ? UiStatusKind.warn : UiStatusKind.success,
+        UiStatusKind.info,
+        'Scan done. ${scanResult.enqueued} queued. Uploading in batches...',
+        notifyNow: false,
+      );
+      int processed = 0;
+      int succeeded = 0;
+      int failed = 0;
+      while (true) {
+        final ProcessQueueResult batch = await _services.backupCoordinator
+            .processQueue(ignoreConstraints: true, maxJobs: 24);
+        processed += batch.processed;
+        succeeded += batch.succeeded;
+        failed += batch.failed;
+        if (batch.processed > 0) {
+          _setUiStatus(
+            UiStatusKind.info,
+            'Uploading... processed $processed, success $succeeded, failed $failed.',
+            notifyNow: false,
+          );
+        }
+        if (batch.processed == 0) {
+          break;
+        }
+      }
+      _setUiStatus(
+        failed > 0 ? UiStatusKind.warn : UiStatusKind.success,
         'Backup complete. Scanned ${scanResult.scanned}, queued ${scanResult.enqueued}, '
-        'processed ${processResult.processed}, failed ${processResult.failed}.',
+        'processed $processed, success $succeeded, failed $failed.',
         notifyNow: false,
       );
       log(_statusMessage!);
     } on BackupPermissionException catch (error) {
       _setUiStatus(UiStatusKind.warn, error.message, notifyNow: false);
     } catch (error) {
-      _setUiStatus(UiStatusKind.error, 'Backup failed: $error', notifyNow: false);
+      _setUiStatus(
+        UiStatusKind.error,
+        'Backup failed: $error',
+        notifyNow: false,
+      );
     } finally {
       if (setLoading) {
         _setLoading(false);
@@ -414,7 +460,11 @@ class AppController extends ChangeNotifier {
     try {
       await _services.backupCoordinator.clearLocalMetadata();
       _settings = BackupSettings.defaults();
-      _setUiStatus(UiStatusKind.info, 'Local metadata cleared.', notifyNow: false);
+      _setUiStatus(
+        UiStatusKind.info,
+        'Local metadata cleared.',
+        notifyNow: false,
+      );
     } catch (error) {
       _setUiStatus(UiStatusKind.error, '$error', notifyNow: false);
     } finally {
@@ -461,6 +511,7 @@ class AppController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _statusRefreshDebounce?.cancel();
     _jobsSubscription?.cancel();
     _services.dispose();
     super.dispose();
@@ -502,8 +553,59 @@ class AppController extends ChangeNotifier {
     notifyListeners();
   }
 
-  void _updateStatusMapping(List<UploadJob> jobs) {
-    _idToStatus = {for (final UploadJob job in jobs) job.localId: job.status};
+  void _scheduleVisibleStatusRefresh() {
+    _statusRefreshDebounce?.cancel();
+    _statusRefreshDebounce = Timer(const Duration(milliseconds: 250), () {
+      unawaited(_refreshVisibleStatuses());
+    });
+  }
+
+  Future<void> _refreshVisibleStatuses() async {
+    final int generation = ++_statusRefreshGeneration;
+    if (_assets.isEmpty) {
+      if (_idToStatus.isNotEmpty) {
+        _idToStatus = <String, JobStatus>{};
+        notifyListeners();
+      }
+      return;
+    }
+    final List<String> ids = _assets.map((AssetEntity a) => a.id).toList();
+    try {
+      final Map<String, JobStatus> statuses = await _services.uploadQueue
+          .getStatusesForLocalIds(ids);
+      if (generation != _statusRefreshGeneration) {
+        return;
+      }
+      if (!mapEquals(_idToStatus, statuses)) {
+        _idToStatus = statuses;
+        notifyListeners();
+      }
+    } catch (error) {
+      log('Status refresh failed: $error');
+    }
+  }
+
+  void _maybeUpdateLiveProgress(UploadJobState state) {
+    final bool active = state.uploading > 0 || state.queued > 0;
+    if (!active) {
+      return;
+    }
+
+    final String liveMessage =
+        'Uploading... ${state.succeeded} done, ${state.uploading} uploading, '
+        '${state.queued} queued, ${state.failed} failed.';
+    if (_statusMessage == liveMessage) {
+      return;
+    }
+
+    _setUiStatus(
+      UiStatusKind.info,
+      liveMessage,
+      actionHint: state.failed > 0
+          ? 'Failed items can be retried from Settings.'
+          : null,
+      notifyNow: false,
+    );
   }
 
   Future<void> fetchAssets() async {
@@ -528,6 +630,7 @@ class AppController extends ChangeNotifier {
     if (paths.isEmpty) {
       log('No media found.');
       _assets = <AssetEntity>[];
+      _idToStatus = <String, JobStatus>{};
       notifyListeners();
       return;
     }
@@ -547,6 +650,7 @@ class AppController extends ChangeNotifier {
     _assetPage = 0;
     _hasMoreAssets = true;
     _assets = <AssetEntity>[];
+    _idToStatus = <String, JobStatus>{};
     notifyListeners();
 
     await loadMoreAssets();
@@ -577,6 +681,7 @@ class AppController extends ChangeNotifier {
       if (chunk.length < _assetFetchPageSize) {
         _hasMoreAssets = false;
       }
+      await _refreshVisibleStatuses();
     } finally {
       _loadingMoreAssets = false;
       notifyListeners();
@@ -589,8 +694,9 @@ class AppController extends ChangeNotifier {
       return;
     }
     try {
-      final List<TelegramSavedMessageDocument> remote =
-          await _services.telegramGateway.listSavedMessageDocuments(limit: 1);
+      final List<TelegramSavedMessageDocument> remote = await _services
+          .telegramGateway
+          .listSavedMessageDocuments(limit: 1);
       if (remote.isNotEmpty) {
         _shouldPromptRestore = true;
       }

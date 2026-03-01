@@ -12,19 +12,52 @@ import '../domain/models.dart';
 import '../storage/secure_store.dart';
 
 const String _backupCaptionPrefix = 'backup_v=2;meta=';
+const String _backupCompactPrefix = 'ab2|';
 
 String encodeBackupCaption(MediaFingerprint fingerprint) {
-  final String jsonPayload = json.encode(fingerprint.toJsonMap());
-  final String encoded = base64Url.encode(utf8.encode(jsonPayload));
-  return '$_backupCaptionPrefix$encoded';
+  final String media = fingerprint.mediaType == MediaType.photo ? 'p' : 'v';
+  return '$_backupCompactPrefix'
+      '${fingerprint.sha256}|'
+      '${fingerprint.sizeBytes}|'
+      '$media|'
+      '${fingerprint.createdAtMs}';
 }
 
 MediaFingerprint? parseBackupCaption(String? caption) {
-  if (caption == null || !caption.startsWith(_backupCaptionPrefix)) {
+  if (caption == null || caption.trim().isEmpty) {
     return null;
   }
 
-  final String encoded = caption.substring(_backupCaptionPrefix.length).trim();
+  final String trimmed = caption.trim();
+
+  if (trimmed.startsWith(_backupCompactPrefix)) {
+    final List<String> parts = trimmed.split('|');
+    if (parts.length != 5) {
+      return null;
+    }
+    final String sha256 = parts[1].trim();
+    final int? sizeBytes = int.tryParse(parts[2]);
+    final String media = parts[3].trim();
+    final int? createdAtMs = int.tryParse(parts[4]);
+    if (sha256.isEmpty || sizeBytes == null || sizeBytes <= 0 || createdAtMs == null) {
+      return null;
+    }
+    final MediaType mediaType = media == 'v' ? MediaType.video : MediaType.photo;
+    return MediaFingerprint(
+      localId: '',
+      sha256: sha256,
+      sizeBytes: sizeBytes,
+      createdAtMs: createdAtMs,
+      mediaType: mediaType,
+    );
+  }
+
+  // Backward compatibility: parse older JSON/base64 caption format.
+  if (!trimmed.startsWith(_backupCaptionPrefix)) {
+    return null;
+  }
+
+  final String encoded = trimmed.substring(_backupCaptionPrefix.length).trim();
   if (encoded.isEmpty) {
     return null;
   }

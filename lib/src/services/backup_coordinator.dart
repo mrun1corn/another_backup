@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
 import 'package:photo_manager/photo_manager.dart';
 
@@ -11,10 +13,17 @@ import '../telegram/telegram_gateway.dart';
 import 'constraint_checker.dart';
 
 class ScanEnqueueResult {
-  const ScanEnqueueResult({required this.scanned, required this.enqueued});
+  const ScanEnqueueResult({
+    required this.scanned,
+    required this.enqueued,
+    required this.maxScannedCreatedAt,
+    required this.fullScanCompleted,
+  });
 
   final int scanned;
   final int enqueued;
+  final DateTime? maxScannedCreatedAt;
+  final bool fullScanCompleted;
 }
 
 class ProcessQueueResult {
@@ -85,51 +94,103 @@ class BackupCoordinator {
     final DateTime checkpoint = await _settingsStore.loadCheckpoint();
 
     _log('Starting scan since ${checkpoint.toIso8601String()}');
-    
+
     // Check permission first
-    final PermissionState permissionState = await PhotoManager.requestPermissionExtend();
+    final PermissionState permissionState =
+        await PhotoManager.requestPermissionExtend();
     if (!permissionState.isAuth) {
       _log('Permission denied: $permissionState');
       throw BackupPermissionException(
         'Photo library permission is required for backup.',
       );
     }
-    
+
     int scanned = 0;
+    int skippedLikelyExisting = 0;
     final List<BackupCandidate> candidates = <BackupCandidate>[];
-    
+    DateTime? maxScannedCreatedAt;
+
     _log('Scanning media library...');
-    
+
     await for (final BackupCandidate candidate in _backupScanner.scanSince(
       checkpoint,
       settings,
+      includeHashes: false,
     )) {
       scanned += 1;
-      candidates.add(candidate);
+      final DateTime createdAt = candidate.createdAt;
+      if (maxScannedCreatedAt == null ||
+          createdAt.isAfter(maxScannedCreatedAt)) {
+        maxScannedCreatedAt = createdAt;
+      }
+      final bool exists = await _uploadQueue.likelyExists(
+        localId: candidate.localId,
+        sizeBytes: candidate.sizeBytes,
+        createdAt: candidate.createdAt,
+      );
+      if (exists) {
+        skippedLikelyExisting += 1;
+        continue;
+      }
+      try {
+        final String checksum = await _sha256File(File(candidate.uri));
+        candidates.add(
+          BackupCandidate(
+            localId: candidate.localId,
+            uri: candidate.uri,
+            mediaType: candidate.mediaType,
+            sizeBytes: candidate.sizeBytes,
+            createdAt: candidate.createdAt,
+            sha256: checksum,
+          ),
+        );
+      } catch (error) {
+        _log('Skipping hash for ${candidate.uri}: $error');
+      }
       if (scanned % 50 == 0) {
         _log('Scanned $scanned items...');
       }
     }
 
-    _log('Scanned $scanned items total');
-    
+    _log(
+      'Scanned $scanned items total, skipped $skippedLikelyExisting likely-existing',
+    );
+
     if (candidates.isEmpty) {
       _log('No new items to backup');
-      await _settingsStore.saveCheckpoint(DateTime.now());
-      return ScanEnqueueResult(scanned: 0, enqueued: 0);
+      final DateTime? nextCheckpoint = computeNextCheckpoint(
+        maxScannedCreatedAt,
+      );
+      if (nextCheckpoint != null) {
+        await _settingsStore.saveCheckpoint(nextCheckpoint);
+      }
+      return ScanEnqueueResult(
+        scanned: scanned,
+        enqueued: 0,
+        maxScannedCreatedAt: maxScannedCreatedAt,
+        fullScanCompleted: true,
+      );
     }
-    
+
     _log('Enqueueing ${candidates.length} candidates...');
     final int enqueued = await _uploadQueue.enqueue(candidates);
     _log('Enqueued $enqueued new jobs');
-    await _settingsStore.saveCheckpoint(DateTime.now());
+    final DateTime? nextCheckpoint = computeNextCheckpoint(maxScannedCreatedAt);
+    if (nextCheckpoint != null) {
+      await _settingsStore.saveCheckpoint(nextCheckpoint);
+    }
 
-    return ScanEnqueueResult(scanned: scanned, enqueued: enqueued);
+    return ScanEnqueueResult(
+      scanned: scanned,
+      enqueued: enqueued,
+      maxScannedCreatedAt: maxScannedCreatedAt,
+      fullScanCompleted: true,
+    );
   }
 
   Future<ProcessQueueResult> processQueue({
     bool ignoreConstraints = false,
-    int maxJobs = 6,
+    int maxJobs = 24,
   }) async {
     final AuthState authState = await _telegramGateway.getAuthState();
     if (!authState.isAuthorized) {
@@ -364,7 +425,8 @@ class BackupCoordinator {
     final List<ReconciledBackup> reconciled = <ReconciledBackup>[];
     final Set<String> usedLocalIds = <String>{};
 
-    for (final List<TelegramSavedMessageDocument> docs in remoteExactByKey.values) {
+    for (final List<TelegramSavedMessageDocument> docs
+        in remoteExactByKey.values) {
       for (final TelegramSavedMessageDocument remote in docs) {
         final MediaFingerprint fp = remote.fingerprint!;
         final String key = _exactKey(
@@ -435,7 +497,8 @@ class BackupCoordinator {
     final int reconciledCount = await _uploadQueue.reconcileSucceededExact(
       reconciled,
     );
-    final int unmatchedRemote = remoteDocs.length - exactMatched - legacyMatched;
+    final int unmatchedRemote =
+        remoteDocs.length - exactMatched - legacyMatched;
     return ReconcileResult(
       remoteDocuments: remoteDocs.length,
       localScanned: localScanned,
@@ -462,4 +525,17 @@ class BackupCoordinator {
   }) {
     return '${sha256.toLowerCase()}|$sizeBytes|${mediaType.value}';
   }
+
+  Future<String> _sha256File(File file) async {
+    final Digest digest = await sha256.bind(file.openRead()).first;
+    return digest.toString();
+  }
+}
+
+@visibleForTesting
+DateTime? computeNextCheckpoint(DateTime? maxScannedCreatedAt) {
+  if (maxScannedCreatedAt == null) {
+    return null;
+  }
+  return maxScannedCreatedAt.add(const Duration(milliseconds: 1));
 }

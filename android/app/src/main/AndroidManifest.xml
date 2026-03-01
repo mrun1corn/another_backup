@@ -10,7 +10,7 @@
         android:maxSdkVersion="32" />
 
     <application
-        android:label="t_new"
+        android:label="Another Backup"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
