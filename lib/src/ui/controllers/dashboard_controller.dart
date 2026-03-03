@@ -25,6 +25,8 @@ enum GalleryLoadState {
   error,
 }
 
+enum DeleteScope { localOnly, cloudOnly, both }
+
 class DashboardController extends ChangeNotifier {
   DashboardController(this._services);
 
@@ -582,6 +584,59 @@ class DashboardController extends ChangeNotifier {
     }
   }
 
+  Future<void> deleteItem(BackupItem item, DeleteScope scope) async {
+    await deleteItems(<BackupItem>[item], scope);
+  }
+
+  Future<void> deleteItems(List<BackupItem> items, DeleteScope scope) async {
+    if (items.isEmpty) {
+      return;
+    }
+    int localDeleted = 0;
+    int cloudDeleted = 0;
+    try {
+      for (final BackupItem item in items) {
+        if (scope == DeleteScope.localOnly || scope == DeleteScope.both) {
+          final bool deletedLocal = await _deleteLocalSide(item);
+          if (deletedLocal) {
+            localDeleted += 1;
+          }
+        }
+        if (scope == DeleteScope.cloudOnly || scope == DeleteScope.both) {
+          final bool deletedCloud = await _deleteCloudSide(item);
+          if (deletedCloud) {
+            cloudDeleted += 1;
+          }
+        }
+      }
+
+      if (localDeleted == 0 && cloudDeleted == 0) {
+        _setUiStatus(
+          UiStatusKind.warn,
+          'Nothing deleted. Selected items are missing on selected target.',
+          notifyNow: false,
+        );
+      } else {
+        final List<String> parts = <String>[];
+        if (localDeleted > 0) {
+          parts.add('local $localDeleted');
+        }
+        if (cloudDeleted > 0) {
+          parts.add('cloud $cloudDeleted');
+        }
+        _setUiStatus(
+          UiStatusKind.success,
+          'Deleted ${parts.join(', ')}.',
+          notifyNow: false,
+        );
+      }
+      await fetchAssets();
+    } catch (error) {
+      _setUiStatus(UiStatusKind.error, 'Delete failed: $error', notifyNow: false);
+      notifyListeners();
+    }
+  }
+
   Future<void> uploadSingleItem(BackupCandidate candidate) async {
     try {
       final int enqueued = await _services.uploadQueue.enqueueSingle(candidate);
@@ -745,6 +800,77 @@ class DashboardController extends ChangeNotifier {
       );
     }
     return candidates;
+  }
+
+  Future<bool> _deleteLocalSide(BackupItem item) async {
+    final LocalMediaRef? local = item.local;
+    if (local == null) {
+      return false;
+    }
+
+    bool deleted = false;
+    try {
+      final dynamic result = await PhotoManager.editor.deleteWithIds(<String>[
+        local.localId,
+      ]);
+      if (result is List<String>) {
+        deleted = result.contains(local.localId);
+      } else if (result is List) {
+        deleted = result.map((dynamic e) => '$e').contains(local.localId);
+      } else if (result is bool) {
+        deleted = result;
+      }
+    } catch (_) {
+      deleted = false;
+    }
+
+    if (deleted) {
+      await _services.uploadQueue.deleteByLocalIds(<String>[local.localId]);
+    }
+    return deleted;
+  }
+
+  Future<bool> _deleteCloudSide(BackupItem item) async {
+    final TelegramSavedMessageDocument? doc = await _resolveCloudDocument(item);
+    if (doc == null) {
+      return false;
+    }
+    await _services.cloudRepository.deleteItem(doc);
+    return true;
+  }
+
+  Future<TelegramSavedMessageDocument?> _resolveCloudDocument(
+    BackupItem item,
+  ) async {
+    if (item.cloud != null) {
+      return item.cloud!.document;
+    }
+    final LocalMediaRef? local = item.local;
+    if (local == null) {
+      return null;
+    }
+
+    final Map<String, UploadJob> jobs = await _services.uploadQueue.getJobsByLocalIds(
+      <String>[local.localId],
+    );
+    final UploadJob? job = jobs[local.localId];
+    if (job == null ||
+        job.remoteChatId == null ||
+        job.remoteMessageId == null ||
+        job.remoteChatId! <= 0 ||
+        job.remoteMessageId! <= 0) {
+      return null;
+    }
+
+    return TelegramSavedMessageDocument(
+      remoteChatId: job.remoteChatId!,
+      remoteMessageId: job.remoteMessageId!,
+      fileName: item.id,
+      sizeBytes: job.sizeBytes,
+      mediaType: local.mediaType,
+      createdAt: local.createdAt,
+      fingerprint: null,
+    );
   }
 
   void _setUiStatus(

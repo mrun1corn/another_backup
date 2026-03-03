@@ -400,6 +400,33 @@ class UploadQueue {
     return updated;
   }
 
+  Future<int> deleteByLocalIds(List<String> localIds) async {
+    if (localIds.isEmpty) {
+      return 0;
+    }
+
+    final Database db = await _database.instance;
+    int deleted = 0;
+    for (int i = 0; i < localIds.length; i += _statusQueryChunkSize) {
+      final List<String> chunk = localIds.sublist(
+        i,
+        i + _statusQueryChunkSize > localIds.length
+            ? localIds.length
+            : i + _statusQueryChunkSize,
+      );
+      final String placeholders = List<String>.filled(
+        chunk.length,
+        '?',
+      ).join(',');
+      deleted += await db.rawDelete(
+        'DELETE FROM upload_jobs WHERE local_id IN ($placeholders);',
+        chunk.cast<Object?>(),
+      );
+    }
+    await _emit();
+    return deleted;
+  }
+
   Future<void> _updateJob(String jobId, Map<String, Object?> changes) async {
     final Database db = await _database.instance;
     await db.update(

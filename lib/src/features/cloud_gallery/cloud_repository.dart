@@ -35,4 +35,11 @@ class CloudRepository {
     final cachedFile = await _cache.put(doc, path);
     return cachedFile.readAsBytes();
   }
+
+  Future<void> deleteItem(TelegramSavedMessageDocument doc) {
+    return _gateway.deleteSavedMessageDocument(
+      chatId: doc.remoteChatId,
+      messageId: doc.remoteMessageId,
+    );
+  }
 }

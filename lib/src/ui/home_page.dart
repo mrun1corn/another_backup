@@ -50,8 +50,11 @@ class _HomePageState extends State<HomePage> {
 
   final ScrollController _scrollController = ScrollController();
   final GlobalKey _timelineSectionKey = GlobalKey();
+  final Set<String> _selectedItemIds = <String>{};
   int _gridCrossAxisCount = 3;
   int _scaleBaseCount = 3;
+
+  bool get _selectionMode => _selectedItemIds.isNotEmpty;
 
   @override
   void initState() {
@@ -69,6 +72,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   void _refresh() {
+    final Set<String> visibleIds = widget.controller.mergedItems
+        .map((BackupItem item) => item.id)
+        .toSet();
+    _selectedItemIds.removeWhere((String id) => !visibleIds.contains(id));
     if (mounted) {
       setState(() {});
     }
@@ -220,6 +227,144 @@ class _HomePageState extends State<HomePage> {
         ),
       );
     }
+  }
+
+  bool _hasLocalSide(BackupItem item) => item.local != null;
+
+  bool _hasCloudSide(BackupItem item) =>
+      item.cloud != null || item.backupState == BackupItemBackupState.backedUp;
+
+  void _toggleSelected(BackupItem item) {
+    setState(() {
+      if (_selectedItemIds.contains(item.id)) {
+        _selectedItemIds.remove(item.id);
+      } else {
+        _selectedItemIds.add(item.id);
+      }
+    });
+  }
+
+  void _enterSelectionWith(BackupItem item) {
+    setState(() {
+      _selectedItemIds.add(item.id);
+    });
+  }
+
+  void _clearSelection() {
+    if (_selectedItemIds.isEmpty) {
+      return;
+    }
+    setState(() {
+      _selectedItemIds.clear();
+    });
+  }
+
+  Future<void> _showBatchDeleteOptions(List<BackupItem> items) async {
+    if (items.isEmpty) {
+      return;
+    }
+    final bool hasAnyLocal = items.any(_hasLocalSide);
+    final bool hasAnyCloud = items.any(_hasCloudSide);
+
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext context) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: <Widget>[
+                Text(
+                  'Delete ${items.length} selected items',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  'Choose where to delete selected items.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+                const SizedBox(height: 10),
+                ListTile(
+                  enabled: hasAnyLocal,
+                  leading: const Icon(Icons.phone_android_outlined),
+                  title: const Text('Delete from device only'),
+                  subtitle: const Text('Keeps Telegram cloud copies.'),
+                  onTap: hasAnyLocal
+                      ? () => _confirmAndDeleteMany(
+                          items: items,
+                          scope: DeleteScope.localOnly,
+                        )
+                      : null,
+                ),
+                ListTile(
+                  enabled: hasAnyCloud,
+                  leading: const Icon(Icons.cloud_outlined),
+                  title: const Text('Delete from cloud only'),
+                  subtitle: const Text('Keeps local device copies.'),
+                  onTap: hasAnyCloud
+                      ? () => _confirmAndDeleteMany(
+                          items: items,
+                          scope: DeleteScope.cloudOnly,
+                        )
+                      : null,
+                ),
+                ListTile(
+                  enabled: hasAnyLocal && hasAnyCloud,
+                  leading: const Icon(Icons.delete_forever_outlined),
+                  title: const Text('Delete from both'),
+                  subtitle: const Text('Removes local and cloud copies.'),
+                  onTap: hasAnyLocal && hasAnyCloud
+                      ? () => _confirmAndDeleteMany(
+                          items: items,
+                          scope: DeleteScope.both,
+                        )
+                      : null,
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> _confirmAndDeleteMany({
+    required List<BackupItem> items,
+    required DeleteScope scope,
+  }) async {
+    Navigator.of(context).pop();
+    final String label = switch (scope) {
+      DeleteScope.localOnly => 'device only',
+      DeleteScope.cloudOnly => 'cloud only',
+      DeleteScope.both => 'both device and cloud',
+    };
+    final bool? confirmed = await showDialog<bool>(
+      context: context,
+      builder: (BuildContext context) {
+        return AlertDialog(
+          title: const Text('Confirm batch delete'),
+          content: Text('Delete ${items.length} items from $label?'),
+          actions: <Widget>[
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Delete'),
+            ),
+          ],
+        );
+      },
+    );
+    if (confirmed != true) {
+      return;
+    }
+    await widget.controller.deleteItems(items, scope);
+    _clearSelection();
   }
 
   void _openViewer(AssetEntity asset, {String? heroTag}) {
@@ -398,11 +543,25 @@ class _HomePageState extends State<HomePage> {
                       : controller.idToStatus[item.local!.localId];
                   return InkWell(
                     key: ValueKey<String>(item.id),
-                    onTap: () => _openTimelineItem(item),
+                    onTap: () {
+                      if (_selectionMode) {
+                        _toggleSelected(item);
+                        return;
+                      }
+                      _openTimelineItem(item);
+                    },
+                    onLongPress: () {
+                      if (_selectionMode) {
+                        _toggleSelected(item);
+                      } else {
+                        _enterSelectionWith(item);
+                      }
+                    },
                     child: _MediaGridTile(
                       item: item,
                       status: status,
                       controller: controller,
+                      selected: _selectedItemIds.contains(item.id),
                     ),
                   );
                 },
@@ -529,8 +688,30 @@ class _HomePageState extends State<HomePage> {
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Another Backup'),
+        leading: _selectionMode
+            ? IconButton(
+                icon: const Icon(Icons.close),
+                tooltip: 'Cancel selection',
+                onPressed: _clearSelection,
+              )
+            : null,
+        title: Text(
+          _selectionMode
+              ? '${_selectedItemIds.length} selected'
+              : 'Another Backup',
+        ),
         actions: <Widget>[
+          if (_selectionMode)
+            IconButton(
+              icon: const Icon(Icons.delete_outline),
+              tooltip: 'Delete selected',
+              onPressed: () {
+                final List<BackupItem> selected = timelineItems
+                    .where((BackupItem item) => _selectedItemIds.contains(item.id))
+                    .toList(growable: false);
+                unawaited(_showBatchDeleteOptions(selected));
+              },
+            ),
           IconButton(
             icon: Icon(
               controller.sortNewestFirst
@@ -546,10 +727,11 @@ class _HomePageState extends State<HomePage> {
             state: controller.workflowState,
             onTap: _showWorkflowSheet,
           ),
-          IconButton(
-            icon: const Icon(Icons.settings_outlined),
-            onPressed: _openSettings,
-          ),
+          if (!_selectionMode)
+            IconButton(
+              icon: const Icon(Icons.settings_outlined),
+              onPressed: _openSettings,
+            ),
         ],
       ),
       body: SafeArea(
@@ -572,13 +754,10 @@ class _HomePageState extends State<HomePage> {
                   behavior: HitTestBehavior.translucent,
                   onScaleStart: _onScaleStart,
                   onScaleUpdate: _onScaleUpdate,
-                  child: Scrollbar(
+                  child: CustomScrollView(
                     controller: _scrollController,
-                    thumbVisibility: true,
-                    child: CustomScrollView(
-                      controller: _scrollController,
-                      physics: const AlwaysScrollableScrollPhysics(),
-                      slivers: <Widget>[
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    slivers: <Widget>[
                       const SliverToBoxAdapter(child: SizedBox(height: 10)),
                       if (controller.lastUiEvent != null)
                         SliverPadding(
@@ -648,16 +827,36 @@ class _HomePageState extends State<HomePage> {
                         timelineItems,
                       ),
                       const SliverToBoxAdapter(child: SizedBox(height: 96)),
-                      ],
-                    ),
+                    ],
                   ),
                 ),
               ),
             ),
-            DateScrubber(
-              timelineDates: timelineDates,
-              onJumpToIndex: _jumpToIndex,
-            ),
+            if (!_selectionMode)
+              DateScrubber(
+                timelineDates: timelineDates,
+                onJumpToIndex: _jumpToIndex,
+              ),
+            if (_selectionMode)
+              Positioned(
+                left: 12,
+                right: 12,
+                bottom: 16,
+                child: SafeArea(
+                  child: FilledButton.icon(
+                    icon: const Icon(Icons.delete_outline),
+                    label: Text('Delete ${_selectedItemIds.length} selected'),
+                    onPressed: () {
+                      final List<BackupItem> selected = timelineItems
+                          .where(
+                            (BackupItem item) => _selectedItemIds.contains(item.id),
+                          )
+                          .toList(growable: false);
+                      unawaited(_showBatchDeleteOptions(selected));
+                    },
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -995,11 +1194,13 @@ class _MediaGridTile extends StatelessWidget {
   const _MediaGridTile({
     required this.item,
     required this.controller,
+    required this.selected,
     this.status,
   });
 
   final BackupItem item;
   final DashboardController controller;
+  final bool selected;
   final JobStatus? status;
 
   @override
@@ -1044,6 +1245,29 @@ class _MediaGridTile extends StatelessWidget {
       fit: StackFit.expand,
       children: <Widget>[
         Hero(tag: heroTag, child: preview),
+        if (selected)
+          Container(color: scheme.primary.withValues(alpha: 0.28)),
+        if (selected)
+          Positioned(
+            top: 6,
+            left: 6,
+            child: Container(
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                shape: BoxShape.circle,
+              ),
+              padding: const EdgeInsets.all(2),
+              child: Icon(Icons.check, size: 14, color: scheme.onPrimary),
+            ),
+          ),
+        Positioned(
+          top: selected ? 28 : 5,
+          left: 5,
+          child: _SourceBadge(
+            isCloudOnly: item.origin == BackupItemOrigin.cloud,
+            isBackedUp: status == JobStatus.succeeded,
+          ),
+        ),
         if (item.isVideo)
           Center(
             child: Icon(
@@ -1103,6 +1327,66 @@ class _StatusIndicator extends StatelessWidget {
         borderRadius: BorderRadius.circular(12),
       ),
       child: Icon(icon, color: color, size: 18),
+    );
+  }
+}
+
+class _SourceBadge extends StatelessWidget {
+  const _SourceBadge({
+    required this.isCloudOnly,
+    required this.isBackedUp,
+  });
+
+  final bool isCloudOnly;
+  final bool isBackedUp;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+
+    late final String label;
+    late final IconData icon;
+    late final Color bg;
+    late final Color fg;
+
+    if (isCloudOnly) {
+      label = 'Cloud';
+      icon = Icons.cloud_outlined;
+      bg = scheme.secondaryContainer.withValues(alpha: 0.88);
+      fg = scheme.onSecondaryContainer;
+    } else if (isBackedUp) {
+      label = 'Both';
+      icon = Icons.cloud_done_outlined;
+      bg = scheme.tertiaryContainer.withValues(alpha: 0.88);
+      fg = scheme.onTertiaryContainer;
+    } else {
+      label = 'Local';
+      icon = Icons.photo_outlined;
+      bg = scheme.surfaceContainerHighest.withValues(alpha: 0.9);
+      fg = scheme.onSurfaceVariant;
+    }
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 12, color: fg),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            style: Theme.of(context).textTheme.labelSmall?.copyWith(
+              color: fg,
+              fontWeight: FontWeight.w700,
+              height: 1,
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

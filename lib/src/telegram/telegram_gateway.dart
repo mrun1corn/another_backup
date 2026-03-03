@@ -168,6 +168,11 @@ abstract class TelegramClientGateway implements TelegramAuthGateway {
     required int messageId,
     String? fileNameHint,
   });
+
+  Future<void> deleteSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+  });
 }
 
 class TdlibTelegramGateway implements TelegramClientGateway {
@@ -522,6 +527,35 @@ class TdlibTelegramGateway implements TelegramClientGateway {
     );
     final File copied = await source.copy(destinationPath);
     return copied.path;
+  }
+
+  @override
+  Future<void> deleteSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+  }) async {
+    await _ensureStarted();
+    await _refreshAuthState();
+
+    if (!_authState.isAuthorized) {
+      throw TelegramGatewayException(
+        'unauthorized',
+        'Login required before deleting cloud media.',
+      );
+    }
+    if (chatId <= 0 || messageId <= 0) {
+      throw TelegramGatewayException(
+        'invalid_remote_id',
+        'Valid chat and message IDs are required.',
+      );
+    }
+
+    await _sendSync(<String, dynamic>{
+      '@type': 'deleteMessages',
+      'chat_id': chatId,
+      'message_ids': <int>[messageId],
+      'revoke': true,
+    });
   }
 
   Future<void> _ensureStarted() async {
@@ -959,6 +993,16 @@ class InMemoryTelegramGateway implements TelegramClientGateway {
     final File file = File(path.join(target.path, name));
     await file.writeAsString('demo-restore:$chatId:$messageId');
     return file.path;
+  }
+
+  @override
+  Future<void> deleteSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+  }) async {
+    if (!_state.isAuthorized) {
+      throw TelegramGatewayException('unauthorized', 'Login required.');
+    }
   }
 
   set isPremiumValue(bool value) {
