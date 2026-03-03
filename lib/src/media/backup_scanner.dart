@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:photo_manager/photo_manager.dart';
 
 import '../domain/models.dart';
+import '../features/media_permission/media_permission_service.dart';
 
 class BackupPermissionException implements Exception {
   BackupPermissionException(this.message);
@@ -24,16 +25,18 @@ abstract class BackupScanner {
 }
 
 class PhotoManagerBackupScanner implements BackupScanner {
+  PhotoManagerBackupScanner(this._mediaPermissionService);
+
+  final MediaPermissionService _mediaPermissionService;
+
   @override
   Stream<BackupCandidate> scanSince(
     DateTime since,
     BackupSettings settings, {
     bool includeHashes = true,
   }) async* {
-    final PermissionState permissionState =
-        await PhotoManager.requestPermissionExtend();
-
-    if (!permissionState.isAuth) {
+    final snapshot = await _mediaPermissionService.getCurrent();
+    if (!snapshot.hasAccess) {
       throw BackupPermissionException(
         'Photo library permission is required for backup.',
       );

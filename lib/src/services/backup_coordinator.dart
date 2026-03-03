@@ -1,11 +1,12 @@
 import 'dart:io';
+import 'dart:isolate';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
-import 'package:photo_manager/photo_manager.dart';
 
 import '../domain/models.dart';
+import '../features/media_permission/media_permission_service.dart';
 import '../media/backup_scanner.dart';
 import '../queue/upload_queue.dart';
 import '../storage/settings_store.dart';
@@ -60,6 +61,26 @@ class ReconcileResult {
   final int reconciled;
 }
 
+enum SmartSyncProgressPhase { scanning, uploading, deferred, done }
+
+class SmartSyncProgressEvent {
+  const SmartSyncProgressEvent({
+    required this.phase,
+    this.scanned = 0,
+    this.scanTarget = 0,
+    this.uploadProcessed = 0,
+    this.uploadTarget = 0,
+    this.constraintsDeferred = false,
+  });
+
+  final SmartSyncProgressPhase phase;
+  final int scanned;
+  final int scanTarget;
+  final int uploadProcessed;
+  final int uploadTarget;
+  final bool constraintsDeferred;
+}
+
 class BackupCoordinator {
   BackupCoordinator({
     required TelegramClientGateway telegramGateway,
@@ -67,12 +88,14 @@ class BackupCoordinator {
     required UploadQueue uploadQueue,
     required BackupSettingsStore settingsStore,
     required DeviceConstraintChecker constraintChecker,
+    required MediaPermissionService mediaPermissionService,
     void Function(String)? onLog,
   }) : _telegramGateway = telegramGateway,
        _backupScanner = backupScanner,
        _uploadQueue = uploadQueue,
        _settingsStore = settingsStore,
        _constraintChecker = constraintChecker,
+       _mediaPermissionService = mediaPermissionService,
        _onLog = onLog;
 
   final TelegramClientGateway _telegramGateway;
@@ -80,6 +103,7 @@ class BackupCoordinator {
   final UploadQueue _uploadQueue;
   final BackupSettingsStore _settingsStore;
   final DeviceConstraintChecker _constraintChecker;
+  final MediaPermissionService _mediaPermissionService;
   void Function(String)? _onLog;
 
   void setLogger(void Function(String)? logger) => _onLog = logger;
@@ -96,10 +120,9 @@ class BackupCoordinator {
     _log('Starting scan since ${checkpoint.toIso8601String()}');
 
     // Check permission first
-    final PermissionState permissionState =
-        await PhotoManager.requestPermissionExtend();
-    if (!permissionState.isAuth) {
-      _log('Permission denied: $permissionState');
+    final permission = await _mediaPermissionService.getCurrent();
+    if (!permission.hasAccess) {
+      _log('Permission denied: $permission');
       throw BackupPermissionException(
         'Photo library permission is required for backup.',
       );
@@ -119,8 +142,8 @@ class BackupCoordinator {
     )) {
       scanned += 1;
       final DateTime createdAt = candidate.createdAt;
-      if (maxScannedCreatedAt == null ||
-          createdAt.isAfter(maxScannedCreatedAt)) {
+      final DateTime? prevMax = maxScannedCreatedAt;
+      if (prevMax == null || createdAt.isAfter(prevMax)) {
         maxScannedCreatedAt = createdAt;
       }
       final bool exists = await _uploadQueue.likelyExists(
@@ -149,6 +172,10 @@ class BackupCoordinator {
       }
       if (scanned % 50 == 0) {
         _log('Scanned $scanned items...');
+      }
+      if (scanned % 20 == 0) {
+        // Yield periodically so UI work can continue.
+        await Future<void>.delayed(Duration.zero);
       }
     }
 
@@ -378,6 +405,7 @@ class BackupCoordinator {
       includeVideos: true,
       includePhotos: true,
       consentAccepted: true,
+      themePreference: ThemePreference.system,
     );
 
     int localScanned = 0;
@@ -510,6 +538,300 @@ class BackupCoordinator {
     );
   }
 
+  Future<SmartSyncResult> smartSync({
+    int maxRemoteMessages = 2000,
+    int maxLocalAssets = 5000,
+    ReconcileMode mode = ReconcileMode.exactThenLegacyFallback,
+    int uploadBatchSize = 24,
+    int maxUploadLoops = 20,
+    int scanTargetHint = 0,
+    void Function(SmartSyncProgressEvent event)? onProgress,
+  }) async {
+    final AuthState authState = await _telegramGateway.getAuthState();
+    if (!authState.isAuthorized) {
+      throw TelegramGatewayException(
+        'unauthorized',
+        'Login required before Smart Sync.',
+      );
+    }
+
+    final permission = await _mediaPermissionService.getCurrent();
+    if (!permission.hasAccess) {
+      throw BackupPermissionException(
+        'Photo library permission is required for backup.',
+      );
+    }
+
+    final BackupSettings settings = await _settingsStore.loadSettings();
+    final DateTime checkpoint = await _settingsStore.loadCheckpoint();
+    final DateTime scanStart = checkpoint
+        .subtract(const Duration(days: 30))
+        .isBefore(DateTime.fromMillisecondsSinceEpoch(0))
+        ? DateTime.fromMillisecondsSinceEpoch(0)
+        : checkpoint.subtract(const Duration(days: 30));
+    final List<TelegramSavedMessageDocument> remoteDocs = await _telegramGateway
+        .listSavedMessageDocuments(
+          limit: maxRemoteMessages,
+          includeLegacy: mode == ReconcileMode.exactThenLegacyFallback,
+        );
+
+    final Map<String, List<TelegramSavedMessageDocument>> remoteExactByKey =
+        <String, List<TelegramSavedMessageDocument>>{};
+    final Map<String, List<TelegramSavedMessageDocument>> remoteLegacyByKey =
+        <String, List<TelegramSavedMessageDocument>>{};
+    for (final TelegramSavedMessageDocument doc in remoteDocs) {
+      if (doc.fingerprint != null) {
+        final String key = _exactKey(
+          sha256: doc.fingerprint!.sha256,
+          sizeBytes: doc.fingerprint!.sizeBytes,
+          mediaType: doc.fingerprint!.mediaType,
+        );
+        remoteExactByKey
+            .putIfAbsent(key, () => <TelegramSavedMessageDocument>[])
+            .add(doc);
+      } else if (mode == ReconcileMode.exactThenLegacyFallback) {
+        final String key = _legacyKey(
+          fileName: doc.fileName,
+          sizeBytes: doc.sizeBytes,
+          mediaType: doc.mediaType,
+        );
+        remoteLegacyByKey
+            .putIfAbsent(key, () => <TelegramSavedMessageDocument>[])
+            .add(doc);
+      }
+    }
+
+    int localScanned = 0;
+    int collisions = 0;
+    DateTime? maxScannedCreatedAt;
+    final Map<String, BackupCandidate> localByExact =
+        <String, BackupCandidate>{};
+    final Set<String> seenLocalIds = <String>{};
+    onProgress?.call(
+      SmartSyncProgressEvent(
+        phase: SmartSyncProgressPhase.scanning,
+        scanned: 0,
+        scanTarget: scanTargetHint,
+      ),
+    );
+
+    Future<void> scanPass(DateTime since) async {
+      await for (final BackupCandidate candidate in _backupScanner.scanSince(
+        since,
+        settings,
+        includeHashes: false,
+      )) {
+        if (localScanned >= maxLocalAssets) {
+          break;
+        }
+        if (!seenLocalIds.add(candidate.localId)) {
+          continue;
+        }
+        localScanned += 1;
+        final DateTime createdAt = candidate.createdAt;
+        final DateTime? prevMax = maxScannedCreatedAt;
+        if (prevMax == null || createdAt.isAfter(prevMax)) {
+          maxScannedCreatedAt = createdAt;
+        }
+        if (localScanned % 25 == 0) {
+          onProgress?.call(
+            SmartSyncProgressEvent(
+              phase: SmartSyncProgressPhase.scanning,
+              scanned: localScanned,
+              scanTarget: scanTargetHint,
+            ),
+          );
+        }
+        if (localScanned % 20 == 0) {
+          // Yield periodically so UI thread remains responsive.
+          await Future<void>.delayed(Duration.zero);
+        }
+        try {
+          final BackupCandidate withHash = BackupCandidate(
+            localId: candidate.localId,
+            uri: candidate.uri,
+            mediaType: candidate.mediaType,
+            sizeBytes: candidate.sizeBytes,
+            createdAt: candidate.createdAt,
+            sha256: await _sha256File(File(candidate.uri)),
+          );
+          final String key = _exactKey(
+            sha256: withHash.sha256,
+            sizeBytes: withHash.sizeBytes,
+            mediaType: withHash.mediaType,
+          );
+          if (localByExact.containsKey(key)) {
+            collisions += 1;
+            continue;
+          }
+          localByExact[key] = withHash;
+        } catch (_) {
+          // Skip local files that disappeared or cannot be read.
+        }
+      }
+    }
+
+    await scanPass(scanStart);
+    if (localScanned < (maxLocalAssets ~/ 3) &&
+        scanStart.millisecondsSinceEpoch > 0 &&
+        localScanned < maxLocalAssets) {
+      await scanPass(DateTime.fromMillisecondsSinceEpoch(0));
+    }
+
+    final List<ReconciledBackup> matchedReconciled = <ReconciledBackup>[];
+    final List<BackupCandidate> missingLocals = <BackupCandidate>[];
+    final Set<String> usedRemote = <String>{};
+
+    for (final BackupCandidate local in localByExact.values) {
+      TelegramSavedMessageDocument? matchedDoc;
+      final String exactKey = _exactKey(
+        sha256: local.sha256,
+        sizeBytes: local.sizeBytes,
+        mediaType: local.mediaType,
+      );
+      final List<TelegramSavedMessageDocument>? exactCandidates =
+          remoteExactByKey[exactKey];
+      if (exactCandidates != null && exactCandidates.isNotEmpty) {
+        for (final TelegramSavedMessageDocument doc in exactCandidates) {
+          final String remoteKey = '${doc.remoteChatId}:${doc.remoteMessageId}';
+          if (!usedRemote.contains(remoteKey)) {
+            matchedDoc = doc;
+            break;
+          }
+        }
+      }
+
+      if (matchedDoc == null && mode == ReconcileMode.exactThenLegacyFallback) {
+        final String legacyKey = _legacyKey(
+          fileName: p.basename(local.uri),
+          sizeBytes: local.sizeBytes,
+          mediaType: local.mediaType,
+        );
+        final List<TelegramSavedMessageDocument>? legacyCandidates =
+            remoteLegacyByKey[legacyKey];
+        if (legacyCandidates != null && legacyCandidates.isNotEmpty) {
+          for (final TelegramSavedMessageDocument doc in legacyCandidates) {
+            final String remoteKey =
+                '${doc.remoteChatId}:${doc.remoteMessageId}';
+            if (!usedRemote.contains(remoteKey)) {
+              matchedDoc = doc;
+              break;
+            }
+          }
+        }
+      }
+
+      if (matchedDoc != null) {
+        usedRemote.add(
+          '${matchedDoc.remoteChatId}:${matchedDoc.remoteMessageId}',
+        );
+        matchedReconciled.add(
+          ReconciledBackup(
+            localId: local.localId,
+            uri: local.uri,
+            mediaType: local.mediaType,
+            sizeBytes: local.sizeBytes,
+            createdAt: local.createdAt,
+            sha256: local.sha256,
+            remoteChatId: matchedDoc.remoteChatId,
+            remoteMessageId: matchedDoc.remoteMessageId,
+          ),
+        );
+      } else {
+        missingLocals.add(local);
+      }
+    }
+
+    final int matchedBackedUp = await _uploadQueue.reconcileSucceededExact(
+      matchedReconciled,
+    );
+    final int missingLocalQueued = await _uploadQueue.enqueue(missingLocals);
+    onProgress?.call(
+      SmartSyncProgressEvent(
+        phase: SmartSyncProgressPhase.uploading,
+        scanned: localScanned,
+        scanTarget: scanTargetHint,
+        uploadProcessed: 0,
+        uploadTarget: missingLocalQueued,
+      ),
+    );
+
+    int uploadProcessed = 0;
+    int uploadSucceeded = 0;
+    int uploadFailed = 0;
+    bool constraintsDeferred = false;
+
+    for (int i = 0; i < maxUploadLoops; i++) {
+      final ProcessQueueResult batch = await processQueue(
+        ignoreConstraints: false,
+        maxJobs: uploadBatchSize,
+      );
+      if (batch.pausedForConstraints) {
+        constraintsDeferred = true;
+        onProgress?.call(
+          SmartSyncProgressEvent(
+            phase: SmartSyncProgressPhase.deferred,
+            scanned: localScanned,
+            scanTarget: scanTargetHint,
+            uploadProcessed: uploadProcessed,
+            uploadTarget: missingLocalQueued,
+            constraintsDeferred: true,
+          ),
+        );
+        break;
+      }
+      uploadProcessed += batch.processed;
+      uploadSucceeded += batch.succeeded;
+      uploadFailed += batch.failed;
+      onProgress?.call(
+        SmartSyncProgressEvent(
+          phase: SmartSyncProgressPhase.uploading,
+          scanned: localScanned,
+          scanTarget: scanTargetHint,
+          uploadProcessed: uploadProcessed,
+          uploadTarget: missingLocalQueued,
+        ),
+      );
+      if (batch.processed == 0) {
+        break;
+      }
+    }
+
+    final List<TelegramSavedMessageDocument> cloudOnlyDocuments = remoteDocs
+        .where((TelegramSavedMessageDocument doc) {
+          final String key = '${doc.remoteChatId}:${doc.remoteMessageId}';
+          return !usedRemote.contains(key);
+        })
+        .toList(growable: false);
+    final DateTime? nextCheckpoint = computeNextCheckpoint(maxScannedCreatedAt);
+    if (nextCheckpoint != null) {
+      await _settingsStore.saveCheckpoint(nextCheckpoint);
+    }
+    onProgress?.call(
+      SmartSyncProgressEvent(
+        phase: SmartSyncProgressPhase.done,
+        scanned: localScanned,
+        scanTarget: scanTargetHint,
+        uploadProcessed: uploadProcessed,
+        uploadTarget: missingLocalQueued,
+      ),
+    );
+
+    return SmartSyncResult(
+      localScanned: localScanned,
+      matchedBackedUp: matchedBackedUp,
+      missingLocalQueued: missingLocalQueued,
+      uploadProcessed: uploadProcessed,
+      uploadSucceeded: uploadSucceeded,
+      uploadFailed: uploadFailed,
+      cloudOnlyCount: cloudOnlyDocuments.length,
+      collisions: collisions,
+      constraintsDeferred: constraintsDeferred,
+      finishedAt: DateTime.now(),
+      cloudOnlyDocuments: cloudOnlyDocuments,
+    );
+  }
+
   String _legacyKey({
     required String fileName,
     required int sizeBytes,
@@ -527,9 +849,13 @@ class BackupCoordinator {
   }
 
   Future<String> _sha256File(File file) async {
-    final Digest digest = await sha256.bind(file.openRead()).first;
-    return digest.toString();
+    final String filePath = file.path;
+    return Isolate.run<String>(() async {
+      final Digest digest = await sha256.bind(File(filePath).openRead()).first;
+      return digest.toString();
+    });
   }
+
 }
 
 @visibleForTesting

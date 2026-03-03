@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 
+import 'package:flutter/services.dart';
 import 'package:libtdjson/libtdjson.dart' as td;
 import 'package:path/path.dart' as path;
 import 'package:path_provider/path_provider.dart';
@@ -13,6 +14,56 @@ import '../storage/secure_store.dart';
 
 const String _backupCaptionPrefix = 'backup_v=2;meta=';
 const String _backupCompactPrefix = 'ab2|';
+const String _restoreFolderName = 'tg_restored';
+const MethodChannel _mediaStoreChannel = MethodChannel(
+  'another_backup/media_store',
+);
+
+enum RestoreSaveTarget { dcimMediaStore, appDocumentsFallback }
+
+String _sanitizeFileName(String input) {
+  final String sanitized = input.replaceAll(RegExp(r'[\\/:*?"<>|]'), '_');
+  return sanitized.isEmpty ? 'telegram_file' : sanitized;
+}
+
+Future<String?> _saveDownloadedFileToDcim({
+  required File source,
+  required String fileNameHint,
+}) async {
+  if (!Platform.isAndroid) {
+    return null;
+  }
+  try {
+    final String sourceName = path.basename(source.path);
+    final String safeName = _sanitizeFileName(
+      fileNameHint.trim().isNotEmpty ? fileNameHint.trim() : sourceName,
+    );
+    final String resolvedName =
+        '${DateTime.now().millisecondsSinceEpoch}_$safeName';
+    final String? uri = await _mediaStoreChannel.invokeMethod<String>(
+      'saveToDcim',
+      <String, dynamic>{
+        'sourcePath': source.path,
+        'fileName': resolvedName,
+        'relativeDir': _restoreFolderName,
+      },
+    );
+    return (uri == null || uri.trim().isEmpty) ? null : uri.trim();
+  } catch (_) {
+    return null;
+  }
+}
+
+Future<Directory> _resolveRestoreDirectory() async {
+  final Directory docs = await getApplicationDocumentsDirectory();
+  final Directory fallback = Directory(
+    path.join(docs.path, 'DCIM', _restoreFolderName),
+  );
+  if (!fallback.existsSync()) {
+    await fallback.create(recursive: true);
+  }
+  return fallback;
+}
 
 String encodeBackupCaption(MediaFingerprint fingerprint) {
   final String media = fingerprint.mediaType == MediaType.photo ? 'p' : 'v';
@@ -39,10 +90,15 @@ MediaFingerprint? parseBackupCaption(String? caption) {
     final int? sizeBytes = int.tryParse(parts[2]);
     final String media = parts[3].trim();
     final int? createdAtMs = int.tryParse(parts[4]);
-    if (sha256.isEmpty || sizeBytes == null || sizeBytes <= 0 || createdAtMs == null) {
+    if (sha256.isEmpty ||
+        sizeBytes == null ||
+        sizeBytes <= 0 ||
+        createdAtMs == null) {
       return null;
     }
-    final MediaType mediaType = media == 'v' ? MediaType.video : MediaType.photo;
+    final MediaType mediaType = media == 'v'
+        ? MediaType.video
+        : MediaType.photo;
     return MediaFingerprint(
       localId: '',
       sha256: sha256,
@@ -105,6 +161,12 @@ abstract class TelegramClientGateway implements TelegramAuthGateway {
     required String localPath,
     required MediaType mediaType,
     MediaFingerprint? fingerprint,
+  });
+
+  Future<String> downloadSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+    String? fileNameHint,
   });
 }
 
@@ -354,6 +416,112 @@ class TdlibTelegramGateway implements TelegramClientGateway {
       remoteMessageId: messageId,
       fileId: '$chatId:$messageId',
     );
+  }
+
+  @override
+  Future<String> downloadSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+    String? fileNameHint,
+  }) async {
+    await _ensureStarted();
+    await _refreshAuthState();
+
+    if (!_authState.isAuthorized) {
+      throw TelegramGatewayException(
+        'unauthorized',
+        'Login required before downloading.',
+      );
+    }
+    if (chatId <= 0 || messageId <= 0) {
+      throw TelegramGatewayException(
+        'invalid_remote_id',
+        'Valid chat and message IDs are required.',
+      );
+    }
+
+    final Map<String, dynamic> message = await _sendSync(<String, dynamic>{
+      '@type': 'getMessage',
+      'chat_id': chatId,
+      'message_id': messageId,
+    });
+    final Map<String, dynamic>? content =
+        message['content'] as Map<String, dynamic>?;
+    if (content == null || content['@type'] != 'messageDocument') {
+      throw TelegramGatewayException(
+        'not_document',
+        'Message is not a downloadable document.',
+      );
+    }
+    final Map<String, dynamic>? documentContent =
+        content['document'] as Map<String, dynamic>?;
+    final Map<String, dynamic>? fileMeta =
+        documentContent?['document'] as Map<String, dynamic>?;
+    if (fileMeta == null) {
+      throw TelegramGatewayException(
+        'file_missing',
+        'Document metadata is missing.',
+      );
+    }
+
+    final int fileId = _asInt(fileMeta['id']);
+    if (fileId <= 0) {
+      throw TelegramGatewayException(
+        'file_id_missing',
+        'Document file id is missing.',
+      );
+    }
+
+    await _sendSync(<String, dynamic>{
+      '@type': 'downloadFile',
+      'file_id': fileId,
+      'priority': 32,
+      'offset': 0,
+      'limit': 0,
+      'synchronous': true,
+    });
+    final Map<String, dynamic> file = await _sendSync(<String, dynamic>{
+      '@type': 'getFile',
+      'file_id': fileId,
+    });
+    final Map<String, dynamic>? local = file['local'] as Map<String, dynamic>?;
+    final String downloadedPath = (local?['path'] as String? ?? '').trim();
+    if (downloadedPath.isEmpty) {
+      throw TelegramGatewayException(
+        'download_failed',
+        'Downloaded file path is empty.',
+      );
+    }
+
+    final File source = File(downloadedPath);
+    if (!source.existsSync()) {
+      throw TelegramGatewayException(
+        'download_failed',
+        'Downloaded file is not available on disk.',
+      );
+    }
+    final String sourceName = path.basename(source.path);
+    final String fileName = _sanitizeFileName(
+      fileNameHint?.trim().isNotEmpty == true
+          ? fileNameHint!.trim()
+          : sourceName,
+    );
+
+    final String? mediaStoreUri = await _saveDownloadedFileToDcim(
+      source: source,
+      fileNameHint: fileName,
+    );
+    if (mediaStoreUri != null) {
+      return mediaStoreUri;
+    }
+
+    final Directory fallbackDir = await _resolveRestoreDirectory();
+    final String destinationPath = path.join(
+      fallbackDir.path,
+      '${DateTime.now().millisecondsSinceEpoch}_$fileName',
+    );
+    final File copied = await source.copy(destinationPath);
+    return copied.path;
   }
 
   Future<void> _ensureStarted() async {
@@ -623,23 +791,24 @@ class TdlibTelegramGateway implements TelegramClientGateway {
       return null;
     }
 
-    final String? captionText = ((content['caption'] as Map<String, dynamic>?)?['text']
-            as String?)
-        ?.trim();
+    final String? captionText =
+        ((content['caption'] as Map<String, dynamic>?)?['text'] as String?)
+            ?.trim();
     final MediaFingerprint? fingerprint = parseBackupCaption(captionText);
     if (fingerprint == null && !includeLegacy) {
       return null;
     }
 
-    final String fileName =
-        (documentContent['file_name'] as String? ?? '').trim();
+    final String fileName = (documentContent['file_name'] as String? ?? '')
+        .trim();
     if (fingerprint == null && fileName.isEmpty) {
       return null;
     }
 
-    final String mimeType =
-        (documentContent['mime_type'] as String? ?? '').toLowerCase();
-    final MediaType mediaType = fingerprint?.mediaType ??
+    final String mimeType = (documentContent['mime_type'] as String? ?? '')
+        .toLowerCase();
+    final MediaType mediaType =
+        fingerprint?.mediaType ??
         (mimeType.startsWith('video/') ? MediaType.video : MediaType.photo);
 
     final Map<String, dynamic>? fileMeta =
@@ -655,6 +824,10 @@ class TdlibTelegramGateway implements TelegramClientGateway {
     if (messageId <= 0) {
       return null;
     }
+    final int dateSeconds = _asInt(message['date']);
+    final DateTime createdAt = dateSeconds > 0
+        ? DateTime.fromMillisecondsSinceEpoch(dateSeconds * 1000)
+        : DateTime.now();
 
     return TelegramSavedMessageDocument(
       remoteChatId: chatId,
@@ -662,6 +835,7 @@ class TdlibTelegramGateway implements TelegramClientGateway {
       fileName: fileName,
       sizeBytes: parsedSizeBytes > 0 ? parsedSizeBytes : fingerprint!.sizeBytes,
       mediaType: mediaType,
+      createdAt: createdAt,
       fingerprint: fingerprint,
     );
   }
@@ -767,6 +941,24 @@ class InMemoryTelegramGateway implements TelegramClientGateway {
       remoteMessageId: DateTime.now().millisecondsSinceEpoch,
       fileId: '$mediaType:$localPath',
     );
+  }
+
+  @override
+  Future<String> downloadSavedMessageDocument({
+    required int chatId,
+    required int messageId,
+    String? fileNameHint,
+  }) async {
+    if (!_state.isAuthorized) {
+      throw TelegramGatewayException('unauthorized', 'Login required.');
+    }
+    final Directory target = await _resolveRestoreDirectory();
+    final String name = (fileNameHint == null || fileNameHint.trim().isEmpty)
+        ? 'restored_$messageId.bin'
+        : fileNameHint.trim();
+    final File file = File(path.join(target.path, name));
+    await file.writeAsString('demo-restore:$chatId:$messageId');
+    return file.path;
   }
 
   set isPremiumValue(bool value) {

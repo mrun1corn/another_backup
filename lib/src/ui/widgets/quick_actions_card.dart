@@ -28,7 +28,10 @@ class QuickActionsCard extends StatelessWidget {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Quick Actions', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Quick Actions',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
             const SizedBox(height: 12),
             SizedBox(
               width: double.infinity,
@@ -51,7 +54,7 @@ class QuickActionsCard extends StatelessWidget {
                 OutlinedButton.icon(
                   onPressed: loading ? null : onReconcile,
                   icon: const Icon(Icons.sync),
-                  label: const Text('Reconcile'),
+                  label: const Text('Smart Sync'),
                 ),
                 OutlinedButton.icon(
                   onPressed: loading ? null : onOpenAlbums,

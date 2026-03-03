@@ -31,6 +31,10 @@ class BackgroundScheduler {
     );
   }
 
+  Future<void> cancelPeriodicTask() async {
+    await Workmanager().cancelByUniqueName(periodicBackupUniqueName);
+  }
+
   Future<void> runNow() async {
     await Workmanager().registerOneOffTask(
       'manual-${DateTime.now().millisecondsSinceEpoch}',
@@ -60,45 +64,15 @@ void callbackDispatcher() {
       final AppServices services = await AppServices.create();
       final DateTime startedAt = DateTime.now();
 
-      final scan = await services.backupCoordinator.scanAndEnqueue();
-      debugPrint(
-        '[bg] scanned=${scan.scanned} enqueued=${scan.enqueued} maxCreatedAt=${scan.maxScannedCreatedAt?.toIso8601String()}',
+      final sync = await services.backupCoordinator.smartSync(
+        uploadBatchSize: backgroundProcessBatchSize,
+        maxUploadLoops: 6,
       );
-
-      int loops = 0;
-      int totalProcessed = 0;
-      int totalSucceeded = 0;
-      int totalFailed = 0;
-      BackgroundDrainDecision decision = BackgroundDrainDecision.continueLoop;
-
-      while (true) {
-        final Duration elapsed = DateTime.now().difference(startedAt);
-        if (elapsed >= backgroundRuntimeBudget) {
-          decision = BackgroundDrainDecision.budget;
-          break;
-        }
-        loops += 1;
-        final result = await services.backupCoordinator.processQueue(
-          maxJobs: backgroundProcessBatchSize,
-        );
-        totalProcessed += result.processed;
-        totalSucceeded += result.succeeded;
-        totalFailed += result.failed;
-        debugPrint(
-          '[bg] loop=$loops processed=${result.processed} succeeded=${result.succeeded} failed=${result.failed} paused=${result.pausedForConstraints}',
-        );
-        decision = decideBackgroundDrain(
-          pausedForConstraints: result.pausedForConstraints,
-          processed: result.processed,
-          elapsed: DateTime.now().difference(startedAt),
-          budget: backgroundRuntimeBudget,
-        );
-        if (decision != BackgroundDrainDecision.continueLoop) {
-          break;
-        }
-      }
       debugPrint(
-        '[bg] done loops=$loops processed=$totalProcessed succeeded=$totalSucceeded failed=$totalFailed stop=${decision.name} elapsedMs=${DateTime.now().difference(startedAt).inMilliseconds}',
+        '[bg] smartSync local=${sync.localScanned} matched=${sync.matchedBackedUp} queued=${sync.missingLocalQueued} uploaded=${sync.uploadSucceeded}/${sync.uploadProcessed} deferred=${sync.constraintsDeferred}',
+      );
+      debugPrint(
+        '[bg] done elapsedMs=${DateTime.now().difference(startedAt).inMilliseconds}',
       );
       await services.dispose();
       return true;

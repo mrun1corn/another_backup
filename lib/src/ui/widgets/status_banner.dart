@@ -10,31 +10,33 @@ class StatusBanner extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    if (event == null) {
+    final BackupUiEvent? currentEvent = event;
+    if (currentEvent == null) {
       return const SizedBox.shrink();
     }
 
-    final BackupSemanticColors colors =
-        Theme.of(context).extension<BackupSemanticColors>()!;
+    final ThemeData theme = Theme.of(context);
+    final BackupSemanticColors? semanticColors =
+        theme.extension<BackupSemanticColors>();
     final Color bg;
     final Color fg;
     final IconData icon;
-    switch (event!.kind) {
+    switch (currentEvent.kind) {
       case UiStatusKind.info:
-        bg = colors.infoBg;
-        fg = colors.infoFg;
+        bg = semanticColors?.infoBg ?? const Color(0xFFEAF2FF);
+        fg = semanticColors?.infoFg ?? const Color(0xFF0B3D91);
         icon = Icons.info_outline;
       case UiStatusKind.success:
-        bg = colors.successBg;
-        fg = colors.successFg;
+        bg = semanticColors?.successBg ?? const Color(0xFFE9F7EF);
+        fg = semanticColors?.successFg ?? const Color(0xFF1E7A3B);
         icon = Icons.check_circle_outline;
       case UiStatusKind.warn:
-        bg = colors.warnBg;
-        fg = colors.warnFg;
+        bg = semanticColors?.warnBg ?? const Color(0xFFFFF4E5);
+        fg = semanticColors?.warnFg ?? const Color(0xFF8A4B08);
         icon = Icons.warning_amber_outlined;
       case UiStatusKind.error:
-        bg = colors.errorBg;
-        fg = colors.errorFg;
+        bg = semanticColors?.errorBg ?? const Color(0xFFFDECEC);
+        fg = semanticColors?.errorFg ?? const Color(0xFFA32020);
         icon = Icons.error_outline;
     }
 
@@ -55,13 +57,13 @@ class StatusBanner extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  event!.message,
+                  currentEvent.message,
                   style: TextStyle(color: fg, fontWeight: FontWeight.w600),
                 ),
-                if (event!.actionHint != null) ...<Widget>[
+                if (currentEvent.actionHint != null) ...<Widget>[
                   const SizedBox(height: 4),
                   Text(
-                    event!.actionHint!,
+                    currentEvent.actionHint!,
                     style: TextStyle(color: fg.withValues(alpha: 0.85)),
                   ),
                 ],

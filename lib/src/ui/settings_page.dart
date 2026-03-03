@@ -1,13 +1,15 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import '../domain/models.dart';
-import 'app_controller.dart';
+import 'controllers/settings_controller.dart';
 import 'widgets/status_banner.dart';
 
 class SettingsPage extends StatefulWidget {
   const SettingsPage({required this.controller, super.key});
 
-  final AppController controller;
+  final SettingsController controller;
 
   @override
   State<SettingsPage> createState() => _SettingsPageState();
@@ -46,7 +48,8 @@ class _SettingsPageState extends State<SettingsPage> {
         return AlertDialog(
           title: const Text('Clear local metadata?'),
           content: const Text(
-            'This removes local queue/checkpoint state only. Telegram cloud files remain.',
+            'This removes local queue/checkpoint/cursor state. '
+            'Telegram cloud files stay untouched.',
           ),
           actions: <Widget>[
             TextButton(
@@ -54,8 +57,11 @@ class _SettingsPageState extends State<SettingsPage> {
               child: const Text('Cancel'),
             ),
             FilledButton(
+              style: FilledButton.styleFrom(
+                backgroundColor: Theme.of(context).colorScheme.error,
+                foregroundColor: Theme.of(context).colorScheme.onError,
+              ),
               onPressed: () => Navigator.of(context).pop(true),
-              style: FilledButton.styleFrom(backgroundColor: Colors.red),
               child: const Text('Clear'),
             ),
           ],
@@ -70,123 +76,170 @@ class _SettingsPageState extends State<SettingsPage> {
 
   @override
   Widget build(BuildContext context) {
-    final AppController controller = widget.controller;
-    final AuthState auth = controller.authState;
+    final SettingsController controller = widget.controller;
     final BackupSettings settings = controller.settings;
-    final UploadJobState jobs = controller.jobState;
+    final AuthState authState = controller.authState;
 
     return Scaffold(
-      appBar: AppBar(title: const Text('Settings & Operations')),
+      appBar: AppBar(title: const Text('Backup Settings')),
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(16),
-          children: <Widget>[
-            StatusBanner(event: controller.lastUiEvent),
-            if (controller.lastUiEvent != null) const SizedBox(height: 12),
-            if (controller.shouldPromptRestore) ...<Widget>[
-              _RestorePromptCard(
+        child: Container(
+          decoration: BoxDecoration(
+            gradient: LinearGradient(
+              colors: <Color>[
+                Theme.of(context).colorScheme.surface,
+                Theme.of(context).colorScheme.surfaceContainerLow,
+              ],
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+            ),
+          ),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+            children: <Widget>[
+              if (controller.lastUiEvent != null) ...<Widget>[
+                StatusBanner(event: controller.lastUiEvent),
+                const SizedBox(height: 12),
+              ],
+              _QuickStatusStrip(settings: settings, authState: authState),
+              const SizedBox(height: 12),
+              _AppearanceCard(
+                current: settings.themePreference,
                 loading: controller.loading,
-                onRestoreNow: controller.reconcileBackupsNow,
-                onLater: controller.dismissRestorePrompt,
+                onChanged: controller.updateThemePreference,
               ),
               const SizedBox(height: 12),
-            ],
-            _ActionsCard(
-              loading: controller.loading,
-              onPrimaryAction: controller.runPrimaryAction,
-              primaryActionLabel: controller.primaryActionLabel,
-              onBackupNow: controller.backupNow,
-              onRestoreStatus: controller.reconcileBackupsNow,
-              onRetryFailed: controller.retryFailedNow,
-              onResetCheckpoint: controller.resetCheckpoint,
-              onDeleteMetadata: _confirmClearMetadata,
-            ),
-            const SizedBox(height: 12),
-            _AuthCard(
-              authState: auth,
-              loading: controller.loading,
-              phoneController: _phoneController,
-              codeController: _codeController,
-              passwordController: _passwordController,
-              onStartLogin: controller.startLogin,
-              onSubmitCode: controller.submitCode,
-              onSubmitPassword: controller.submitPassword,
-              onLogout: controller.logout,
-            ),
-            const SizedBox(height: 12),
-            _ConsentCard(
-              accepted: settings.consentAccepted,
-              onChanged: (bool value) {
-                controller.updateSettings(
-                  settings.copyWith(
-                    consentAccepted: value,
-                    autoBackupEnabled: value ? settings.autoBackupEnabled : false,
-                  ),
-                );
-              },
-            ),
-            const SizedBox(height: 12),
-            _SettingsCard(
-              settings: settings,
-              loading: controller.loading,
-              onChanged: controller.updateSettings,
-            ),
-            const SizedBox(height: 12),
-            ExpansionTile(
-              initiallyExpanded: false,
-              title: const Text('Queue & Logs'),
-              subtitle: Text(
-                'Queued ${jobs.queued} • Uploading ${jobs.uploading} • Failed ${jobs.failed}',
+              _SettingsHeader(
+                authState: authState,
+                loading: controller.loading,
+                onRunSyncNow: () {
+                  controller.maybeRunAutoSmartSync(
+                    force: true,
+                    userInitiated: true,
+                  );
+                },
               ),
-              children: <Widget>[
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: _QueueSummary(jobs: jobs),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: _JobsList(jobs: jobs.jobs),
-                ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  child: _DebugLogs(logs: controller.logs),
+              const SizedBox(height: 12),
+              if (controller.shouldPromptRestore) ...<Widget>[
+                _RestorePromptCard(
+                  loading: controller.loading,
+                  onRestoreNow: () {
+                    controller.maybeRunAutoSmartSync(
+                      force: true,
+                      userInitiated: true,
+                    );
+                  },
+                  onLater: controller.dismissRestorePrompt,
                 ),
                 const SizedBox(height: 12),
               ],
-            ),
-          ],
+              _AccountCard(
+                authState: authState,
+                loading: controller.loading,
+                phoneController: _phoneController,
+                codeController: _codeController,
+                passwordController: _passwordController,
+                onStartLogin: controller.startLogin,
+                onSubmitCode: controller.submitCode,
+                onSubmitPassword: controller.submitPassword,
+                onLogout: controller.logout,
+              ),
+              const SizedBox(height: 12),
+              _ConsentCard(
+                accepted: settings.consentAccepted,
+                loading: controller.loading,
+                onChanged: (bool value) {
+                  controller.updateSettings(
+                    settings.copyWith(
+                      consentAccepted: value,
+                      autoBackupEnabled: value
+                          ? settings.autoBackupEnabled
+                          : false,
+                    ),
+                  );
+                },
+              ),
+              const SizedBox(height: 12),
+              _PolicyCard(
+                settings: settings,
+                loading: controller.loading,
+                onChanged: controller.updateSettings,
+              ),
+              const SizedBox(height: 12),
+              _MaintenanceCard(
+                loading: controller.loading,
+                onRunSyncNow: () {
+                  controller.maybeRunAutoSmartSync(
+                    force: true,
+                    userInitiated: true,
+                  );
+                },
+                onClearMetadata: _confirmClearMetadata,
+              ),
+            ],
+          ),
         ),
       ),
     );
   }
 }
 
-class _ConsentCard extends StatelessWidget {
-  const _ConsentCard({required this.accepted, required this.onChanged});
+class _SettingsHeader extends StatelessWidget {
+  const _SettingsHeader({
+    required this.authState,
+    required this.loading,
+    required this.onRunSyncNow,
+  });
 
-  final bool accepted;
-  final ValueChanged<bool> onChanged;
+  final AuthState authState;
+  final bool loading;
+  final VoidCallback onRunSyncNow;
 
   @override
   Widget build(BuildContext context) {
-    return Card(
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final String authLabel = switch (authState.stage) {
+      AuthStage.loggedOut => 'Logged out',
+      AuthStage.awaitingCode => 'Waiting for code',
+      AuthStage.awaitingPassword => 'Waiting for password',
+      AuthStage.authorized => 'Authorized',
+    };
+
+    return _SettingsSectionCard(
+      color: scheme.primaryContainer,
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Consent', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            const Text(
-              'Backups are uploaded to your Telegram cloud account (Saved Messages). '
-              'This is not local-only backup.',
+            Text(
+              'Cloud Backup Control',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                color: scheme.onPrimaryContainer,
+                fontWeight: FontWeight.w700,
+              ),
             ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('I understand and accept this behavior'),
-              value: accepted,
-              onChanged: onChanged,
+            const SizedBox(height: 6),
+            Text(
+              'Account: $authLabel',
+              style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                color: scheme.onPrimaryContainer,
+              ),
+            ),
+            if (authState.phoneNumber != null) ...<Widget>[
+              const SizedBox(height: 2),
+              Text(
+                'Phone: ${authState.phoneNumber}',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: scheme.onPrimaryContainer.withValues(alpha: 0.88),
+                ),
+              ),
+            ],
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: loading ? null : onRunSyncNow,
+              icon: const Icon(Icons.sync),
+              label: const Text('Run smart sync'),
             ),
           ],
         ),
@@ -195,8 +248,8 @@ class _ConsentCard extends StatelessWidget {
   }
 }
 
-class _AuthCard extends StatelessWidget {
-  const _AuthCard({
+class _AccountCard extends StatelessWidget {
+  const _AccountCard({
     required this.authState,
     required this.loading,
     required this.phoneController,
@@ -221,21 +274,23 @@ class _AuthCard extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final bool canInputPhone = authState.stage == AuthStage.loggedOut;
-    final bool showCode = authState.stage == AuthStage.awaitingCode;
-    final bool showPassword = authState.stage == AuthStage.awaitingPassword;
+    final bool awaitingCode = authState.stage == AuthStage.awaitingCode;
+    final bool awaitingPassword = authState.stage == AuthStage.awaitingPassword;
     final bool authorized = authState.stage == AuthStage.authorized;
 
-    return Card(
+    return _SettingsSectionCard(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Authentication', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Text('State: ${authState.stage.value}'),
-            if (authState.phoneNumber != null) Text('Phone: ${authState.phoneNumber}'),
-            const SizedBox(height: 8),
+            Text(
+              'Telegram Account',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 10),
             TextField(
               controller: phoneController,
               enabled: canInputPhone && !loading,
@@ -243,47 +298,58 @@ class _AuthCard extends StatelessWidget {
               decoration: const InputDecoration(
                 labelText: 'Phone number',
                 hintText: '+15551234567',
+                border: OutlineInputBorder(),
               ),
             ),
             if (canInputPhone) ...<Widget>[
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               FilledButton(
-                onPressed: loading ? null : () => onStartLogin(phoneController.text),
-                child: const Text('Start login'),
+                onPressed: loading
+                    ? null
+                    : () => onStartLogin(phoneController.text),
+                child: const Text('Send verification code'),
               ),
             ],
-            if (showCode) ...<Widget>[
-              const SizedBox(height: 8),
+            if (awaitingCode) ...<Widget>[
+              const SizedBox(height: 12),
               TextField(
                 controller: codeController,
                 keyboardType: TextInputType.number,
-                decoration: const InputDecoration(labelText: 'Verification code'),
+                decoration: const InputDecoration(
+                  labelText: 'Verification code',
+                  border: OutlineInputBorder(),
+                ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               FilledButton(
                 onPressed: loading ? null : () => onSubmitCode(codeController.text),
                 child: const Text('Submit code'),
               ),
             ],
-            if (showPassword) ...<Widget>[
-              const SizedBox(height: 8),
+            if (awaitingPassword) ...<Widget>[
+              const SizedBox(height: 12),
               TextField(
                 controller: passwordController,
                 obscureText: true,
-                decoration: const InputDecoration(labelText: 'Account password'),
+                decoration: const InputDecoration(
+                  labelText: 'Account password',
+                  border: OutlineInputBorder(),
+                ),
               ),
-              const SizedBox(height: 8),
+              const SizedBox(height: 10),
               FilledButton(
-                onPressed:
-                    loading ? null : () => onSubmitPassword(passwordController.text),
+                onPressed: loading
+                    ? null
+                    : () => onSubmitPassword(passwordController.text),
                 child: const Text('Submit password'),
               ),
             ],
             if (authorized) ...<Widget>[
-              const SizedBox(height: 8),
-              OutlinedButton(
+              const SizedBox(height: 12),
+              OutlinedButton.icon(
                 onPressed: loading ? null : onLogout,
-                child: const Text('Logout'),
+                icon: const Icon(Icons.logout),
+                label: const Text('Logout'),
               ),
             ],
           ],
@@ -293,8 +359,52 @@ class _AuthCard extends StatelessWidget {
   }
 }
 
-class _SettingsCard extends StatelessWidget {
-  const _SettingsCard({
+class _ConsentCard extends StatelessWidget {
+  const _ConsentCard({
+    required this.accepted,
+    required this.loading,
+    required this.onChanged,
+  });
+
+  final bool accepted;
+  final bool loading;
+  final ValueChanged<bool> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return _SettingsSectionCard(
+      child: Padding(
+        padding: const EdgeInsets.all(14),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Consent',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'Backups are uploaded to Telegram Saved Messages. '
+              'This app does not use a custom backend storage.',
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('I understand and accept this behavior'),
+              value: accepted,
+              onChanged: loading ? null : onChanged,
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _PolicyCard extends StatelessWidget {
+  const _PolicyCard({
     required this.settings,
     required this.loading,
     required this.onChanged,
@@ -308,53 +418,61 @@ class _SettingsCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final bool enabled = settings.consentAccepted;
 
-    return Card(
+    return _SettingsSectionCard(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Backup policy', style: Theme.of(context).textTheme.titleMedium),
+            Text(
+              'Backup Policy',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              enabled
+                  ? 'Policy is active.'
+                  : 'Accept consent first to activate backup policy.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
             const SizedBox(height: 8),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Auto backup enabled'),
-              subtitle: const Text('Periodic background sync task'),
+            _PolicyToggleTile(
+              title: 'Auto backup enabled',
+              subtitle: 'Run periodic background backup',
               value: enabled && settings.autoBackupEnabled,
               onChanged: loading || !enabled
                   ? null
-                  : (bool value) =>
-                        onChanged(settings.copyWith(autoBackupEnabled: value)),
+                  : (bool value) {
+                      onChanged(settings.copyWith(autoBackupEnabled: value));
+                    },
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Wi-Fi only'),
+            _PolicyToggleTile(
+              title: 'Wi-Fi only',
               value: settings.wifiOnly,
               onChanged: loading || !enabled
                   ? null
                   : (bool value) => onChanged(settings.copyWith(wifiOnly: value)),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Require charging'),
+            _PolicyToggleTile(
+              title: 'Require charging',
               value: settings.requireCharging,
               onChanged: loading || !enabled
                   ? null
                   : (bool value) =>
                         onChanged(settings.copyWith(requireCharging: value)),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Include photos'),
+            _PolicyToggleTile(
+              title: 'Include photos',
               value: settings.includePhotos,
               onChanged: loading || !enabled
                   ? null
                   : (bool value) =>
                         onChanged(settings.copyWith(includePhotos: value)),
             ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('Include videos'),
+            _PolicyToggleTile(
+              title: 'Include videos',
               value: settings.includeVideos,
               onChanged: loading || !enabled
                   ? null
@@ -368,44 +486,29 @@ class _SettingsCard extends StatelessWidget {
   }
 }
 
-class _ActionsCard extends StatelessWidget {
-  const _ActionsCard({
+class _MaintenanceCard extends StatelessWidget {
+  const _MaintenanceCard({
     required this.loading,
-    required this.onPrimaryAction,
-    required this.primaryActionLabel,
-    required this.onBackupNow,
-    required this.onRestoreStatus,
-    required this.onRetryFailed,
-    required this.onResetCheckpoint,
-    required this.onDeleteMetadata,
+    required this.onRunSyncNow,
+    required this.onClearMetadata,
   });
 
   final bool loading;
-  final VoidCallback onPrimaryAction;
-  final String primaryActionLabel;
-  final VoidCallback onBackupNow;
-  final VoidCallback onRestoreStatus;
-  final VoidCallback onRetryFailed;
-  final VoidCallback onResetCheckpoint;
-  final VoidCallback onDeleteMetadata;
+  final VoidCallback onRunSyncNow;
+  final VoidCallback onClearMetadata;
 
   @override
   Widget build(BuildContext context) {
-    return Card(
+    return _SettingsSectionCard(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Quick backup operations',
-                style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 12),
-            SizedBox(
-              width: double.infinity,
-              child: FilledButton.icon(
-                onPressed: loading ? null : onPrimaryAction,
-                icon: const Icon(Icons.play_arrow),
-                label: Text(primaryActionLabel),
+            Text(
+              'Maintenance',
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
               ),
             ),
             const SizedBox(height: 10),
@@ -413,56 +516,26 @@ class _ActionsCard extends StatelessWidget {
               spacing: 8,
               runSpacing: 8,
               children: <Widget>[
-                OutlinedButton(
-                  onPressed: loading ? null : onBackupNow,
-                  child: const Text('Backup Now'),
+                FilledButton.icon(
+                  onPressed: loading ? null : onRunSyncNow,
+                  icon: const Icon(Icons.sync),
+                  label: const Text('Run sync now'),
                 ),
-                OutlinedButton(
-                  onPressed: loading ? null : onRestoreStatus,
-                  child: const Text('Restore Status'),
-                ),
-                OutlinedButton(
-                  onPressed: loading ? null : onRetryFailed,
-                  child: const Text('Retry Failed'),
-                ),
-                OutlinedButton(
-                  onPressed: loading ? null : onResetCheckpoint,
-                  child: const Text('Reset Scan'),
-                ),
-                TextButton(
-                  onPressed: loading ? null : onDeleteMetadata,
-                  style: TextButton.styleFrom(foregroundColor: Colors.red),
-                  child: const Text('Clear Local Metadata'),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: Theme.of(context).colorScheme.error,
+                  ),
+                  onPressed: loading ? null : onClearMetadata,
+                  icon: const Icon(Icons.delete_outline),
+                  label: const Text('Clear local metadata'),
                 ),
               ],
             ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _QueueSummary extends StatelessWidget {
-  const _QueueSummary({required this.jobs});
-
-  final UploadJobState jobs;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Queue summary', style: Theme.of(context).textTheme.titleMedium),
             const SizedBox(height: 8),
-            Text('Queued: ${jobs.queued}'),
-            Text('Uploading: ${jobs.uploading}'),
-            Text('Succeeded: ${jobs.succeeded}'),
-            Text('Failed: ${jobs.failed}'),
-            Text('Paused: ${jobs.paused}'),
+            Text(
+              'Use metadata clear only for local reset/troubleshooting.',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           ],
         ),
       ),
@@ -483,30 +556,32 @@ class _RestorePromptCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Card(
-      color: Colors.amber.shade50,
+    return _SettingsSectionCard(
+      color: Theme.of(context).colorScheme.tertiaryContainer,
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
             Text(
               'Restore Backup Status',
-              style: Theme.of(context).textTheme.titleMedium,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
             ),
             const SizedBox(height: 8),
             const Text(
-              'Existing backups were found in Telegram, but local status is empty. '
-              'Restore backup markers now?',
+              'Cloud backups were found while local status is empty. '
+              'You can restore backup markers now.',
             ),
-            const SizedBox(height: 12),
+            const SizedBox(height: 10),
             Wrap(
               spacing: 8,
               runSpacing: 8,
               children: <Widget>[
                 FilledButton(
                   onPressed: loading ? null : onRestoreNow,
-                  child: const Text('Restore status now'),
+                  child: const Text('Restore now'),
                 ),
                 OutlinedButton(
                   onPressed: loading ? null : onLater,
@@ -521,76 +596,183 @@ class _RestorePromptCard extends StatelessWidget {
   }
 }
 
-class _JobsList extends StatelessWidget {
-  const _JobsList({required this.jobs});
+class _SettingsSectionCard extends StatelessWidget {
+  const _SettingsSectionCard({required this.child, this.color});
 
-  final List<UploadJob> jobs;
+  final Widget child;
+  final Color? color;
 
   @override
   Widget build(BuildContext context) {
     return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text('Recent jobs', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            if (jobs.isEmpty)
-              const Text('No jobs yet.')
-            else
-              ...jobs.take(20).map((UploadJob job) {
-                return ListTile(
-                  dense: true,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text('${job.mediaType.value} • ${job.status.value}'),
-                  subtitle: Text(job.uri),
-                  trailing: job.errorCode != null ? Text(job.errorCode!) : null,
-                );
-              }),
-          ],
+      elevation: 0,
+      color: color,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+      child: child,
+    );
+  }
+}
+
+class _QuickStatusStrip extends StatelessWidget {
+  const _QuickStatusStrip({required this.settings, required this.authState});
+
+  final BackupSettings settings;
+  final AuthState authState;
+
+  @override
+  Widget build(BuildContext context) {
+    final String authLabel = switch (authState.stage) {
+      AuthStage.loggedOut => 'Logged out',
+      AuthStage.awaitingCode => 'Awaiting code',
+      AuthStage.awaitingPassword => 'Awaiting password',
+      AuthStage.authorized => 'Authorized',
+    };
+    final String policyLabel = settings.autoBackupEnabled
+        ? (settings.wifiOnly ? 'Wi-Fi only' : 'Any network')
+        : 'Auto backup off';
+
+    return Wrap(
+      spacing: 8,
+      runSpacing: 8,
+      children: <Widget>[
+        _StatusChip(icon: Icons.verified_user_outlined, label: authLabel),
+        _StatusChip(
+          icon: settings.autoBackupEnabled
+              ? Icons.cloud_done_outlined
+              : Icons.cloud_off_outlined,
+          label: policyLabel,
         ),
+        _StatusChip(
+          icon: settings.requireCharging
+              ? Icons.battery_charging_full
+              : Icons.battery_std,
+          label: settings.requireCharging ? 'Charging required' : 'No charging rule',
+        ),
+      ],
+    );
+  }
+}
+
+class _StatusChip extends StatelessWidget {
+  const _StatusChip({required this.icon, required this.label});
+
+  final IconData icon;
+  final String label;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(999),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Icon(icon, size: 15, color: scheme.onSurfaceVariant),
+          const SizedBox(width: 6),
+          Text(label, style: Theme.of(context).textTheme.labelMedium),
+        ],
       ),
     );
   }
 }
 
-class _DebugLogs extends StatelessWidget {
-  const _DebugLogs({required this.logs});
+class _PolicyToggleTile extends StatelessWidget {
+  const _PolicyToggleTile({
+    required this.title,
+    required this.value,
+    required this.onChanged,
+    this.subtitle,
+  });
 
-  final List<String> logs;
+  final String title;
+  final String? subtitle;
+  final bool value;
+  final ValueChanged<bool>? onChanged;
 
   @override
   Widget build(BuildContext context) {
-    return Card(
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 6),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(10),
+      ),
+      child: SwitchListTile(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 10),
+        title: Text(title),
+        subtitle: subtitle == null ? null : Text(subtitle!),
+        value: value,
+        onChanged: onChanged,
+      ),
+    );
+  }
+}
+
+class _AppearanceCard extends StatelessWidget {
+  const _AppearanceCard({
+    required this.current,
+    required this.loading,
+    required this.onChanged,
+  });
+
+  final ThemePreference current;
+  final bool loading;
+  final Future<void> Function(ThemePreference) onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final String subtitle = switch (current) {
+      ThemePreference.system => 'Follows device theme',
+      ThemePreference.light => 'Always use light mode',
+      ThemePreference.dark => 'Always use dark mode',
+    };
+    return _SettingsSectionCard(
       child: Padding(
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.all(14),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: <Widget>[
-            Text('Debug Logs', style: Theme.of(context).textTheme.titleMedium),
-            const SizedBox(height: 8),
-            Container(
-              height: 200,
-              decoration: BoxDecoration(
-                color: Colors.black.withValues(alpha: 0.05),
-                borderRadius: BorderRadius.circular(8),
+            Text(
+              'Appearance',
+              style: theme.textTheme.titleMedium?.copyWith(
+                fontWeight: FontWeight.w700,
               ),
-              child: logs.isEmpty
-                  ? const Center(child: Text('No logs yet'))
-                  : ListView.builder(
-                      padding: const EdgeInsets.all(8),
-                      itemCount: logs.length,
-                      itemBuilder: (BuildContext context, int index) {
-                        return Text(
-                          logs[index],
-                          style: const TextStyle(
-                            fontFamily: 'monospace',
-                            fontSize: 11,
-                          ),
-                        );
-                      },
-                    ),
+            ),
+            const SizedBox(height: 6),
+            Text(subtitle, style: theme.textTheme.bodySmall),
+            const SizedBox(height: 10),
+            SegmentedButton<ThemePreference>(
+              segments: const <ButtonSegment<ThemePreference>>[
+                ButtonSegment<ThemePreference>(
+                  value: ThemePreference.system,
+                  label: Text('System'),
+                  icon: Icon(Icons.brightness_auto_outlined),
+                ),
+                ButtonSegment<ThemePreference>(
+                  value: ThemePreference.light,
+                  label: Text('Light'),
+                  icon: Icon(Icons.light_mode_outlined),
+                ),
+                ButtonSegment<ThemePreference>(
+                  value: ThemePreference.dark,
+                  label: Text('Dark'),
+                  icon: Icon(Icons.dark_mode_outlined),
+                ),
+              ],
+              selected: <ThemePreference>{current},
+              onSelectionChanged: loading
+                  ? null
+                  : (Set<ThemePreference> selected) {
+                      if (selected.isNotEmpty) {
+                        unawaited(onChanged(selected.first));
+                      }
+                    },
             ),
           ],
         ),

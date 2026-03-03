@@ -2,6 +2,33 @@ import 'dart:convert';
 
 enum MediaType { photo, video }
 
+enum ThemePreference { system, light, dark }
+
+extension ThemePreferenceX on ThemePreference {
+  String get value {
+    switch (this) {
+      case ThemePreference.system:
+        return 'system';
+      case ThemePreference.light:
+        return 'light';
+      case ThemePreference.dark:
+        return 'dark';
+    }
+  }
+
+  static ThemePreference fromValue(String? value) {
+    switch (value) {
+      case 'light':
+        return ThemePreference.light;
+      case 'dark':
+        return ThemePreference.dark;
+      case 'system':
+      default:
+        return ThemePreference.system;
+    }
+  }
+}
+
 extension MediaTypeX on MediaType {
   String get value {
     switch (this) {
@@ -216,6 +243,7 @@ class BackupSettings {
     required this.includeVideos,
     required this.includePhotos,
     required this.consentAccepted,
+    required this.themePreference,
   });
 
   factory BackupSettings.defaults() {
@@ -226,6 +254,7 @@ class BackupSettings {
       includeVideos: true,
       includePhotos: true,
       consentAccepted: false,
+      themePreference: ThemePreference.system,
     );
   }
 
@@ -246,6 +275,9 @@ class BackupSettings {
       includeVideos: raw['includeVideos'] as bool? ?? true,
       includePhotos: raw['includePhotos'] as bool? ?? true,
       consentAccepted: raw['consentAccepted'] as bool? ?? false,
+      themePreference: ThemePreferenceX.fromValue(
+        raw['themePreference'] as String?,
+      ),
     );
   }
 
@@ -255,6 +287,7 @@ class BackupSettings {
   final bool includeVideos;
   final bool includePhotos;
   final bool consentAccepted;
+  final ThemePreference themePreference;
 
   String toJsonString() {
     return json.encode(<String, Object>{
@@ -264,6 +297,7 @@ class BackupSettings {
       'includeVideos': includeVideos,
       'includePhotos': includePhotos,
       'consentAccepted': consentAccepted,
+      'themePreference': themePreference.value,
     });
   }
 
@@ -274,6 +308,7 @@ class BackupSettings {
     bool? includeVideos,
     bool? includePhotos,
     bool? consentAccepted,
+    ThemePreference? themePreference,
   }) {
     return BackupSettings(
       wifiOnly: wifiOnly ?? this.wifiOnly,
@@ -282,6 +317,7 @@ class BackupSettings {
       includeVideos: includeVideos ?? this.includeVideos,
       includePhotos: includePhotos ?? this.includePhotos,
       consentAccepted: consentAccepted ?? this.consentAccepted,
+      themePreference: themePreference ?? this.themePreference,
     );
   }
 }
@@ -405,6 +441,7 @@ class TelegramSavedMessageDocument {
     required this.fileName,
     required this.sizeBytes,
     required this.mediaType,
+    required this.createdAt,
     this.fingerprint,
   });
 
@@ -413,6 +450,7 @@ class TelegramSavedMessageDocument {
   final String fileName;
   final int sizeBytes;
   final MediaType mediaType;
+  final DateTime createdAt;
   final MediaFingerprint? fingerprint;
 }
 
@@ -436,4 +474,32 @@ class ReconciledBackup {
   final String sha256;
   final int remoteChatId;
   final int remoteMessageId;
+}
+
+class SmartSyncResult {
+  const SmartSyncResult({
+    required this.localScanned,
+    required this.matchedBackedUp,
+    required this.missingLocalQueued,
+    required this.uploadProcessed,
+    required this.uploadSucceeded,
+    required this.uploadFailed,
+    required this.cloudOnlyCount,
+    required this.collisions,
+    required this.constraintsDeferred,
+    required this.finishedAt,
+    required this.cloudOnlyDocuments,
+  });
+
+  final int localScanned;
+  final int matchedBackedUp;
+  final int missingLocalQueued;
+  final int uploadProcessed;
+  final int uploadSucceeded;
+  final int uploadFailed;
+  final int cloudOnlyCount;
+  final int collisions;
+  final bool constraintsDeferred;
+  final DateTime finishedAt;
+  final List<TelegramSavedMessageDocument> cloudOnlyDocuments;
 }

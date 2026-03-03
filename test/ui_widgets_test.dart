@@ -25,7 +25,9 @@ void main() {
     );
   }
 
-  testWidgets('StatusBanner renders message and hint', (WidgetTester tester) async {
+  testWidgets('StatusBanner renders message and hint', (
+    WidgetTester tester,
+  ) async {
     const BackupUiEvent event = BackupUiEvent(
       kind: UiStatusKind.warn,
       message: 'Paused for constraints',
@@ -64,6 +66,6 @@ void main() {
 
     expect(find.text('Restore Status'), findsOneWidget);
     expect(find.text('Refresh'), findsOneWidget);
-    expect(find.text('Reconcile'), findsOneWidget);
+    expect(find.text('Smart Sync'), findsOneWidget);
   });
 }

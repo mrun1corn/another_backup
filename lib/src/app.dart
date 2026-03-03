@@ -3,85 +3,93 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import 'bootstrap.dart';
-import 'ui/backup_theme.dart';
-import 'ui/app_controller.dart';
+import 'ui/app_theme.dart';
+import 'ui/controllers/dashboard_controller.dart';
+import 'ui/controllers/settings_controller.dart';
 import 'ui/home_page.dart';
 
-class BackupApp extends StatelessWidget {
+class BackupApp extends StatefulWidget {
   const BackupApp({required this.services, super.key});
 
   final AppServices services;
 
   @override
-  Widget build(BuildContext context) {
-    final AppController controller = AppController(services);
+  State<BackupApp> createState() => _BackupAppState();
+}
 
-    return MaterialApp(
-      title: 'Another Backup',
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(seedColor: const Color(0xFF0088CC)),
-        useMaterial3: true,
-        cardTheme: const CardThemeData(
-          elevation: 0,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.all(Radius.circular(16)),
+class _BackupAppState extends State<BackupApp> {
+  late final DashboardController _dashboardController;
+  late final SettingsController _settingsController;
+
+  @override
+  void initState() {
+    super.initState();
+    _dashboardController = DashboardController(widget.services);
+    _settingsController = SettingsController(
+      widget.services,
+      onAuthChanged: (_) {
+        unawaited(_dashboardController.refreshAuthState());
+      },
+      onSettingsChanged: (_) {
+        unawaited(_dashboardController.refreshSettings());
+      },
+      onSyncRequested: ({bool force = false, bool userInitiated = false}) {
+        return _dashboardController.maybeRunAutoSmartSync(
+          force: force,
+          userInitiated: userInitiated,
+        );
+      },
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _settingsController,
+      builder: (BuildContext context, _) {
+        return MaterialApp(
+          title: 'Another Backup',
+          theme: AppTheme.light(),
+          darkTheme: AppTheme.dark(),
+          themeMode: _settingsController.themeMode,
+          home: _BootstrapPage(
+            dashboardController: _dashboardController,
+            settingsController: _settingsController,
           ),
-        ),
-        filledButtonTheme: FilledButtonThemeData(
-          style: FilledButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-          ),
-        ),
-        outlinedButtonTheme: OutlinedButtonThemeData(
-          style: OutlinedButton.styleFrom(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(12),
-            ),
-          ),
-        ),
-        extensions: const <ThemeExtension<dynamic>>[
-          BackupSemanticColors(
-            infoBg: Color(0xFFE8F1FF),
-            infoFg: Color(0xFF0F4C9F),
-            successBg: Color(0xFFE8F8EC),
-            successFg: Color(0xFF1D7A34),
-            warnBg: Color(0xFFFFF4E5),
-            warnFg: Color(0xFF9A5B00),
-            errorBg: Color(0xFFFFEBEE),
-            errorFg: Color(0xFFB3261E),
-          ),
-        ],
-      ),
-      home: _BootstrapPage(controller: controller),
+        );
+      },
     );
   }
 }
 
 class _BootstrapPage extends StatefulWidget {
-  const _BootstrapPage({required this.controller});
+  const _BootstrapPage({
+    required this.dashboardController,
+    required this.settingsController,
+  });
 
-  final AppController controller;
+  final DashboardController dashboardController;
+  final SettingsController settingsController;
 
   @override
   State<_BootstrapPage> createState() => _BootstrapPageState();
 }
 
-class _BootstrapPageState extends State<_BootstrapPage> {
+class _BootstrapPageState extends State<_BootstrapPage>
+    with WidgetsBindingObserver {
   Object? _initError;
 
   @override
   void initState() {
     super.initState();
-    unawaited(_initializeController());
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_initializeControllers());
   }
 
-  Future<void> _initializeController() async {
+  Future<void> _initializeControllers() async {
     try {
-      await widget.controller.initialize();
+      await widget.dashboardController.initialize();
+      await widget.settingsController.initialize();
     } catch (error) {
       if (!mounted) {
         return;
@@ -94,15 +102,28 @@ class _BootstrapPageState extends State<_BootstrapPage> {
 
   @override
   void dispose() {
-    widget.controller.dispose();
+    WidgetsBinding.instance.removeObserver(this);
+    widget.settingsController.dispose();
+    widget.dashboardController.dispose();
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(widget.dashboardController.onAppResumed());
+      unawaited(widget.settingsController.onAppResumed());
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     return Stack(
       children: <Widget>[
-        HomePage(controller: widget.controller),
+        HomePage(
+          controller: widget.dashboardController,
+          settingsController: widget.settingsController,
+        ),
         if (_initError != null)
           Positioned(
             left: 12,

@@ -1,28 +1,57 @@
+import 'dart:async';
+import 'dart:collection';
+import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:photo_manager/photo_manager.dart';
 
+import '../core/models/backup_item.dart';
 import '../domain/models.dart';
-import 'app_controller.dart';
+import 'controllers/dashboard_controller.dart';
+import 'controllers/settings_controller.dart';
 import 'settings_page.dart';
-import 'widgets/backup_health_card.dart';
-import 'widgets/dashboard_header_card.dart';
-import 'widgets/quick_actions_card.dart';
-import 'widgets/queue_breakdown_card.dart';
+import 'workflow_models.dart';
+import 'widgets/constraint_prompt_card.dart';
+import 'widgets/date_scrubber.dart';
 import 'widgets/status_banner.dart';
+import 'widgets/workflow_status_icon.dart';
+import 'widgets/workflow_status_sheet.dart';
 
 class HomePage extends StatefulWidget {
-  const HomePage({required this.controller, super.key});
+  const HomePage({
+    required this.controller,
+    required this.settingsController,
+    super.key,
+  });
 
-  final AppController controller;
+  final DashboardController controller;
+  final SettingsController settingsController;
 
   @override
   State<HomePage> createState() => _HomePageState();
 }
 
 class _HomePageState extends State<HomePage> {
+  static const List<String> _monthNames = <String>[
+    'January',
+    'February',
+    'March',
+    'April',
+    'May',
+    'June',
+    'July',
+    'August',
+    'September',
+    'October',
+    'November',
+    'December',
+  ];
+
   final ScrollController _scrollController = ScrollController();
+  final GlobalKey _timelineSectionKey = GlobalKey();
+  int _gridCrossAxisCount = 3;
+  int _scaleBaseCount = 3;
 
   @override
   void initState() {
@@ -49,7 +78,7 @@ class _HomePageState extends State<HomePage> {
     if (!_scrollController.hasClients) {
       return;
     }
-    final double threshold = 300;
+    final double threshold = 360;
     final bool nearBottom =
         _scrollController.position.pixels >=
         (_scrollController.position.maxScrollExtent - threshold);
@@ -58,17 +87,156 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  void _openViewer(AssetEntity asset) {
+  void _jumpToIndex(int index) {
+    if (!_scrollController.hasClients) {
+      return;
+    }
+    final int total = widget.controller.mergedItems.length;
+    if (total <= 1) {
+      return;
+    }
+
+    final int clamped = index.clamp(0, total - 1);
+    final bool towardOlder = widget.controller.sortNewestFirst
+        ? clamped > ((total - 1) * 0.9)
+        : clamped < ((total - 1) * 0.1);
+    if (towardOlder && widget.controller.hasMoreAssets) {
+      widget.controller.loadMoreAssets();
+    }
+
+    final int rowCount = (total + _gridCrossAxisCount - 1) ~/ _gridCrossAxisCount;
+    final int rowIndex = (clamped / _gridCrossAxisCount).floor();
+    final double rowFraction = rowCount <= 1 ? 0 : rowIndex / (rowCount - 1);
+
+    double target =
+        _scrollController.position.maxScrollExtent * (clamped / (total - 1));
+    final double? sectionTop = _timelineSectionTop();
+    if (sectionTop != null) {
+      final double available =
+          (_scrollController.position.maxScrollExtent - sectionTop)
+              .clamp(0.0, double.infinity)
+              .toDouble();
+      target = sectionTop + (available * rowFraction);
+    }
+
+    _scrollController.jumpTo(
+      target.clamp(
+        _scrollController.position.minScrollExtent,
+        _scrollController.position.maxScrollExtent,
+      ),
+    );
+  }
+
+  void _onScaleStart(ScaleStartDetails details) {
+    if (details.pointerCount < 2) {
+      return;
+    }
+    _scaleBaseCount = _gridCrossAxisCount;
+  }
+
+  void _onScaleUpdate(ScaleUpdateDetails details) {
+    if (details.pointerCount < 2) {
+      return;
+    }
+    int next = _scaleBaseCount;
+    if (details.scale > 1.10) {
+      next = (_scaleBaseCount + 1).clamp(2, 6);
+    } else if (details.scale < 0.90) {
+      next = (_scaleBaseCount - 1).clamp(2, 6);
+    }
+    if (next != _gridCrossAxisCount) {
+      setState(() {
+        _gridCrossAxisCount = next;
+      });
+    }
+  }
+
+  double? _timelineSectionTop() {
+    final BuildContext? sectionContext = _timelineSectionKey.currentContext;
+    final BuildContext? scrollContext =
+        _scrollController.position.context.notificationContext;
+    if (sectionContext == null || scrollContext == null) {
+      return null;
+    }
+
+    final RenderObject? sectionObject = sectionContext.findRenderObject();
+    final RenderObject? scrollObject = scrollContext.findRenderObject();
+    if (sectionObject is! RenderBox || scrollObject is! RenderBox) {
+      return null;
+    }
+
+    final Offset sectionGlobal = sectionObject.localToGlobal(Offset.zero);
+    final Offset scrollGlobal = scrollObject.localToGlobal(Offset.zero);
+    final double relativeY = sectionGlobal.dy - scrollGlobal.dy;
+    return (_scrollController.offset + relativeY)
+        .clamp(
+          _scrollController.position.minScrollExtent,
+          _scrollController.position.maxScrollExtent,
+        )
+        .toDouble();
+  }
+
+  Future<void> _showWorkflowSheet() async {
+    final DashboardController controller = widget.controller;
+    await showModalBottomSheet<void>(
+      context: context,
+      showDragHandle: true,
+      builder: (BuildContext context) {
+        return WorkflowStatusSheet(
+          state: controller.workflowState,
+          summary: controller.workflowSummary,
+          lastSmartSyncAt: controller.lastSmartSyncAt,
+          matched: controller.lastMatchedBackedUp,
+          uploaded: controller.lastUploadedSucceeded,
+          failed: controller.lastUploadedFailed,
+          onOpenSettings: () {
+            Navigator.of(context).pop();
+            _openSettings();
+          },
+        );
+      },
+    );
+  }
+
+  void _openSettings() {
     Navigator.of(context).push(
       MaterialPageRoute(
         builder: (BuildContext context) =>
-            _MediaViewer(asset: asset, controller: widget.controller),
+            SettingsPage(controller: widget.settingsController),
+      ),
+    );
+  }
+
+  void _openTimelineItem(BackupItem item) {
+    if (item.origin == BackupItemOrigin.local && item.local != null) {
+      _openViewer(item.local!.asset, heroTag: 'media:${item.id}');
+      return;
+    }
+    if (item.cloud != null) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (BuildContext context) =>
+              _CloudViewer(item: item, controller: widget.controller),
+        ),
+      );
+    }
+  }
+
+  void _openViewer(AssetEntity asset, {String? heroTag}) {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (BuildContext context) =>
+            _MediaViewer(
+              asset: asset,
+              controller: widget.controller,
+              heroTag: heroTag,
+            ),
       ),
     );
   }
 
   Future<void> _showAlbumsBottomSheet() async {
-    final AppController controller = widget.controller;
+    final DashboardController controller = widget.controller;
     final List<AssetPathEntity> albums = controller.albums;
     if (albums.isEmpty) {
       return;
@@ -108,11 +276,257 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
+  List<Widget> _buildTimelineSlivers(
+    BuildContext context,
+    DashboardController controller,
+    List<BackupItem> timelineItems,
+  ) {
+    if (controller.galleryLoadState == GalleryLoadState.loading) {
+      return <Widget>[
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: const SliverToBoxAdapter(child: _TimelineLoadingState()),
+        ),
+      ];
+    }
+    if (controller.galleryLoadState == GalleryLoadState.permissionLimitedEmpty) {
+      return <Widget>[
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: SliverToBoxAdapter(
+            child: _LimitedAccessEmptyState(
+              onManageSelectedPhotos: () {
+                unawaited(controller.openLimitedSelectionPicker());
+              },
+              onAllowAllPhotos: () {
+                unawaited(controller.openMediaPermissionSettings());
+              },
+              onRetry: () {
+                unawaited(controller.retryGalleryLoad());
+              },
+            ),
+          ),
+        ),
+      ];
+    }
+    if (controller.galleryLoadState == GalleryLoadState.permissionDenied) {
+      return <Widget>[
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: SliverToBoxAdapter(
+            child: _PermissionDeniedState(
+              onGrantPermission: () {
+                unawaited(controller.requestMediaPermissionFromUser());
+              },
+              onOpenSettings: () {
+                unawaited(controller.openMediaPermissionSettings());
+              },
+            ),
+          ),
+        ),
+      ];
+    }
+    if (controller.galleryLoadState == GalleryLoadState.error) {
+      return <Widget>[
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: SliverToBoxAdapter(
+            child: _TimelineErrorState(
+              onRetry: () {
+                unawaited(controller.retryGalleryLoad());
+              },
+            ),
+          ),
+        ),
+      ];
+    }
+    if (timelineItems.isEmpty) {
+      return <Widget>[
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+          sliver: const SliverToBoxAdapter(child: _TimelineEmptyState()),
+        ),
+      ];
+    }
+
+    final List<_MonthBucket> buckets = _buildMonthBuckets(timelineItems);
+    final List<Widget> slivers = <Widget>[];
+    for (final _MonthBucket bucket in buckets) {
+      slivers.add(
+        SliverPersistentHeader(
+          pinned: true,
+          delegate: _MonthHeaderDelegate(label: bucket.label),
+        ),
+      );
+      for (final _DayBucket day in bucket.days) {
+        slivers.add(
+          SliverToBoxAdapter(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              child: Text(
+                day.label,
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ),
+        );
+        slivers.add(
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(horizontal: 2),
+            sliver: SliverGrid(
+              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: _gridCrossAxisCount,
+                crossAxisSpacing: 2,
+                mainAxisSpacing: 2,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (BuildContext context, int index) {
+                  final int globalIndex = day.startIndex + index;
+                  if (controller.hasMoreAssets &&
+                      !controller.loadingMoreAssets &&
+                      globalIndex >= timelineItems.length - 18) {
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      controller.loadMoreAssets();
+                    });
+                  }
+                  final BackupItem item = day.items[index];
+                  final JobStatus? status = item.local == null
+                      ? null
+                      : controller.idToStatus[item.local!.localId];
+                  return InkWell(
+                    key: ValueKey<String>(item.id),
+                    onTap: () => _openTimelineItem(item),
+                    child: _MediaGridTile(
+                      item: item,
+                      status: status,
+                      controller: controller,
+                    ),
+                  );
+                },
+                childCount: day.items.length,
+                addAutomaticKeepAlives: false,
+                addRepaintBoundaries: true,
+                addSemanticIndexes: false,
+              ),
+            ),
+          ),
+        );
+      }
+    }
+    slivers.add(
+      SliverToBoxAdapter(
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: controller.loadingMoreAssets
+              ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
+              : controller.hasMoreAssets
+              ? const Center(child: Text('Loading older media...'))
+              : const SizedBox.shrink(),
+        ),
+      ),
+    );
+    return slivers;
+  }
+
+  List<_MonthBucket> _buildMonthBuckets(List<BackupItem> items) {
+    final List<_MonthBucket> buckets = <_MonthBucket>[];
+    String? activeKey;
+    String? activeLabel;
+    List<BackupItem> activeItems = <BackupItem>[];
+    int startIndex = 0;
+    int index = 0;
+    for (final BackupItem item in items) {
+      final DateTime dt = item.createdAt;
+      final String key = '${dt.year}-${dt.month.toString().padLeft(2, '0')}';
+      final String label = '${_monthNames[dt.month - 1]} ${dt.year}';
+      if (activeKey == null) {
+        activeKey = key;
+        activeLabel = label;
+        startIndex = index;
+      }
+      if (key != activeKey) {
+        final List<_DayBucket> dayBuckets = _buildDayBuckets(activeItems, startIndex);
+        buckets.add(
+          _MonthBucket(
+            label: activeLabel!,
+            days: dayBuckets,
+            startIndex: startIndex,
+          ),
+        );
+        activeKey = key;
+        activeLabel = label;
+        activeItems = <BackupItem>[];
+        startIndex = index;
+      }
+      activeItems.add(item);
+      index += 1;
+    }
+    if (activeLabel != null && activeItems.isNotEmpty) {
+      final List<_DayBucket> dayBuckets = _buildDayBuckets(activeItems, startIndex);
+      buckets.add(
+        _MonthBucket(label: activeLabel, days: dayBuckets, startIndex: startIndex),
+      );
+    }
+    return buckets;
+  }
+
+  List<_DayBucket> _buildDayBuckets(List<BackupItem> items, int startIndex) {
+    final List<_DayBucket> days = <_DayBucket>[];
+    String? activeKey;
+    List<BackupItem> activeItems = <BackupItem>[];
+    int index = startIndex;
+    int dayStart = startIndex;
+    for (final BackupItem item in items) {
+      final DateTime dt = item.createdAt;
+      final String key =
+          '${dt.year}-${dt.month.toString().padLeft(2, '0')}-${dt.day.toString().padLeft(2, '0')}';
+      if (activeKey == null) {
+        activeKey = key;
+        dayStart = index;
+      }
+      if (key != activeKey) {
+        days.add(
+          _DayBucket(
+            label: _dayLabel(activeItems.first.createdAt),
+            items: activeItems,
+            startIndex: dayStart,
+          ),
+        );
+        activeKey = key;
+        activeItems = <BackupItem>[];
+        dayStart = index;
+      }
+      activeItems.add(item);
+      index += 1;
+    }
+    if (activeItems.isNotEmpty) {
+      days.add(
+        _DayBucket(
+          label: _dayLabel(activeItems.first.createdAt),
+          items: activeItems,
+          startIndex: dayStart,
+        ),
+      );
+    }
+    return days;
+  }
+
+  String _dayLabel(DateTime dt) {
+    final String month = _monthNames[dt.month - 1];
+    return '$month ${dt.day}';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final AppController controller = widget.controller;
-    final List<AssetEntity> assets = controller.assets;
-    final Map<String, JobStatus> statusMap = controller.idToStatus;
+    final DashboardController controller = widget.controller;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final List<BackupItem> timelineItems = controller.mergedItems;
+    final List<DateTime> timelineDates = timelineItems
+        .map((BackupItem item) => item.createdAt)
+        .toList(growable: false);
 
     return Scaffold(
       appBar: AppBar(
@@ -121,183 +535,130 @@ class _HomePageState extends State<HomePage> {
           IconButton(
             icon: Icon(
               controller.sortNewestFirst
-                  ? Icons.arrow_downward
-                  : Icons.arrow_upward,
+                  ? Icons.arrow_downward_rounded
+                  : Icons.arrow_upward_rounded,
             ),
+            tooltip: controller.sortNewestFirst ? 'Newest first' : 'Oldest first',
             onPressed: () {
               controller.setSortNewestFirst(!controller.sortNewestFirst);
             },
-            tooltip: controller.sortNewestFirst ? 'Newest first' : 'Oldest first',
+          ),
+          WorkflowStatusIcon(
+            state: controller.workflowState,
+            onTap: _showWorkflowSheet,
           ),
           IconButton(
             icon: const Icon(Icons.settings_outlined),
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (BuildContext context) =>
-                      SettingsPage(controller: controller),
-                ),
-              );
-            },
+            onPressed: _openSettings,
           ),
         ],
       ),
       body: SafeArea(
-        child: RefreshIndicator(
-          onRefresh: controller.refreshDashboard,
-          child: ListView(
-            controller: _scrollController,
-            padding: const EdgeInsets.all(12),
-            children: <Widget>[
-              StatusBanner(event: controller.lastUiEvent),
-              if (controller.lastUiEvent != null) const SizedBox(height: 12),
-              DashboardHeaderCard(
-                hasAuth: controller.hasAuth,
-                needsRestorePrompt: controller.needsRestorePrompt,
-                primaryActionLabel: controller.primaryActionLabel,
-                successRatio: controller.successRatio,
-              ),
-              const SizedBox(height: 12),
-              BackupHealthCard(
-                hasFailures: controller.hasFailures,
-                hasQueued: controller.hasQueued,
-                needsRestore: controller.needsRestorePrompt,
-              ),
-              const SizedBox(height: 12),
-              QuickActionsCard(
-                loading: controller.loading,
-                primaryLabel: controller.primaryActionLabel,
-                onPrimary: controller.runPrimaryAction,
-                onRefresh: controller.refreshDashboard,
-                onReconcile: controller.reconcileBackupsNow,
-                onOpenSettings: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute(
-                      builder: (BuildContext context) =>
-                          SettingsPage(controller: controller),
-                    ),
-                  );
-                },
-                onOpenAlbums: _showAlbumsBottomSheet,
-              ),
-              const SizedBox(height: 12),
-              QueueBreakdownCard(state: controller.jobState),
-              const SizedBox(height: 12),
-              _MediaPreviewSection(
-                assets: assets,
-                statusMap: statusMap,
-                hasMoreAssets: controller.hasMoreAssets,
-                loadingMoreAssets: controller.loadingMoreAssets,
-                onOpenViewer: _openViewer,
-                onSelectAlbum: _showAlbumsBottomSheet,
-                onLoadMore: controller.loadMoreAssets,
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _MediaPreviewSection extends StatelessWidget {
-  const _MediaPreviewSection({
-    required this.assets,
-    required this.statusMap,
-    required this.hasMoreAssets,
-    required this.loadingMoreAssets,
-    required this.onOpenViewer,
-    required this.onSelectAlbum,
-    required this.onLoadMore,
-  });
-
-  final List<AssetEntity> assets;
-  final Map<String, JobStatus> statusMap;
-  final bool hasMoreAssets;
-  final bool loadingMoreAssets;
-  final ValueChanged<AssetEntity> onOpenViewer;
-  final VoidCallback onSelectAlbum;
-  final VoidCallback onLoadMore;
-
-  @override
-  Widget build(BuildContext context) {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+        child: Stack(
           children: <Widget>[
-            Row(
-              children: <Widget>[
-                Text('Media Preview', style: Theme.of(context).textTheme.titleMedium),
-                const Spacer(),
-                TextButton.icon(
-                  onPressed: onSelectAlbum,
-                  icon: const Icon(Icons.photo_library_outlined),
-                  label: const Text('Albums'),
+            Container(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: <Color>[scheme.surface, scheme.surfaceContainerLow],
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
                 ),
-              ],
+              ),
+              child: RefreshIndicator(
+                onRefresh: () => controller.maybeRunAutoSmartSync(
+                  force: true,
+                  userInitiated: true,
+                ),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.translucent,
+                  onScaleStart: _onScaleStart,
+                  onScaleUpdate: _onScaleUpdate,
+                  child: Scrollbar(
+                    controller: _scrollController,
+                    thumbVisibility: true,
+                    child: CustomScrollView(
+                      controller: _scrollController,
+                      physics: const AlwaysScrollableScrollPhysics(),
+                      slivers: <Widget>[
+                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      if (controller.lastUiEvent != null)
+                        SliverPadding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          sliver: SliverToBoxAdapter(
+                            child: StatusBanner(event: controller.lastUiEvent),
+                          ),
+                        ),
+                      if (controller.lastUiEvent != null)
+                        const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        sliver: SliverToBoxAdapter(
+                          child: _SyncHeroCard(
+                            summary: controller.workflowSummary,
+                            progress: controller.syncProgress,
+                            onSyncNow: () {
+                              controller.maybeRunAutoSmartSync(
+                                force: true,
+                                userInitiated: true,
+                              );
+                            },
+                            onAlbumsTap: _showAlbumsBottomSheet,
+                          ),
+                        ),
+                      ),
+                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      SliverPadding(
+                        padding: const EdgeInsets.symmetric(horizontal: 12),
+                        sliver: SliverToBoxAdapter(
+                          child: _GalleryMetaBar(
+                            visible: timelineItems.length,
+                            local: controller.assets.length,
+                            hasMore: controller.hasMoreAssets,
+                            loading: controller.loadingMoreAssets,
+                            columns: _gridCrossAxisCount,
+                          ),
+                        ),
+                      ),
+                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      if (controller.showBatteryOptimizationPrompt)
+                        SliverPadding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          sliver: SliverToBoxAdapter(
+                            child: ConstraintPromptCard(
+                              hint: controller.activeConstraintHint,
+                              onAllowBackground: () {
+                                controller.openSystemBatteryOptimizationSettings();
+                              },
+                              onDisableRequireCharging: () {
+                                controller.disableRequireChargingPolicy();
+                              },
+                              onDismiss: () {
+                                controller.dismissConstraintPrompt();
+                              },
+                            ),
+                          ),
+                        ),
+                      if (controller.showBatteryOptimizationPrompt)
+                        const SliverToBoxAdapter(child: SizedBox(height: 10)),
+                      SliverToBoxAdapter(
+                        child: Container(key: _timelineSectionKey, height: 1),
+                      ),
+                      ..._buildTimelineSlivers(
+                        context,
+                        controller,
+                        timelineItems,
+                      ),
+                      const SliverToBoxAdapter(child: SizedBox(height: 96)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
             ),
-            const SizedBox(height: 8),
-            if (assets.isEmpty)
-              Column(
-                children: <Widget>[
-                  const SizedBox(height: 18),
-                  const Icon(Icons.photo_outlined, size: 42),
-                  const SizedBox(height: 8),
-                  const Text('No media loaded yet.'),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Pull to refresh or choose another album.',
-                    style: Theme.of(context).textTheme.bodySmall,
-                  ),
-                  const SizedBox(height: 18),
-                ],
-              )
-            else
-              GridView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                padding: EdgeInsets.zero,
-                gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-                  crossAxisCount: 3,
-                  crossAxisSpacing: 6,
-                  mainAxisSpacing: 6,
-                ),
-                itemCount: assets.length,
-                itemBuilder: (BuildContext context, int index) {
-                  final AssetEntity asset = assets[index];
-                  final JobStatus? status = statusMap[asset.id];
-                  return GestureDetector(
-                    onTap: () => onOpenViewer(asset),
-                    child: _MediaGridItem(asset: asset, status: status),
-                  );
-                },
-              ),
-            const SizedBox(height: 8),
-            if (loadingMoreAssets)
-              const Center(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 10),
-                  child: SizedBox(
-                    height: 20,
-                    width: 20,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-              )
-            else if (hasMoreAssets)
-              Center(
-                child: TextButton(
-                  onPressed: onLoadMore,
-                  child: const Text('Load more'),
-                ),
-              )
-            else if (assets.isNotEmpty)
-              Text(
-                'End of media list',
-                style: Theme.of(context).textTheme.bodySmall,
-              ),
+            DateScrubber(
+              timelineDates: timelineDates,
+              onJumpToIndex: _jumpToIndex,
+            ),
           ],
         ),
       ),
@@ -305,42 +666,399 @@ class _MediaPreviewSection extends StatelessWidget {
   }
 }
 
-class _MediaGridItem extends StatelessWidget {
-  const _MediaGridItem({required this.asset, this.status});
+class _SyncHeroCard extends StatelessWidget {
+  const _SyncHeroCard({
+    required this.summary,
+    required this.progress,
+    required this.onSyncNow,
+    required this.onAlbumsTap,
+  });
 
-  final AssetEntity asset;
+  final String summary;
+  final SyncProgress progress;
+  final VoidCallback onSyncNow;
+  final VoidCallback onAlbumsTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ThemeData theme = Theme.of(context);
+    final ColorScheme scheme = theme.colorScheme;
+    return Card(
+      elevation: 0,
+      color: scheme.primaryContainer,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Backup Workflow',
+              style: theme.textTheme.titleMedium?.copyWith(
+                color: scheme.onPrimaryContainer,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              summary,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: scheme.onPrimaryContainer,
+              ),
+            ),
+            const SizedBox(height: 12),
+            LinearProgressIndicator(
+              value: progress.indeterminate ? null : progress.fraction,
+              minHeight: 8,
+              borderRadius: BorderRadius.circular(999),
+              backgroundColor: scheme.primary.withValues(alpha: 0.35),
+              valueColor: AlwaysStoppedAnimation<Color>(scheme.secondary),
+            ),
+            const SizedBox(height: 6),
+            Text(
+              progress.label,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: scheme.onPrimaryContainer.withValues(alpha: 0.85),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: <Widget>[
+                FilledButton.icon(
+                  onPressed: onSyncNow,
+                  icon: const Icon(Icons.sync),
+                  label: const Text('Sync now'),
+                ),
+                OutlinedButton.icon(
+                  style: OutlinedButton.styleFrom(
+                    side: BorderSide(color: scheme.outlineVariant),
+                    foregroundColor: scheme.onPrimaryContainer,
+                  ),
+                  onPressed: onAlbumsTap,
+                  icon: const Icon(Icons.collections_bookmark_outlined),
+                  label: const Text('Albums'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _GalleryMetaBar extends StatelessWidget {
+  const _GalleryMetaBar({
+    required this.visible,
+    required this.local,
+    required this.hasMore,
+    required this.loading,
+    required this.columns,
+  });
+
+  final int visible;
+  final int local;
+  final bool hasMore;
+  final bool loading;
+  final int columns;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final String tail = loading
+        ? 'loading...'
+        : hasMore
+        ? 'more available'
+        : 'fully loaded';
+
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerHigh.withValues(alpha: 0.92),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: <Widget>[
+          Icon(
+            Icons.photo_library_outlined,
+            size: 18,
+            color: scheme.onSurfaceVariant,
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              '$visible shown • $local local • $columns cols • $tail',
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TimelineEmptyState extends StatelessWidget {
+  const _TimelineEmptyState();
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 32, horizontal: 18),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        children: <Widget>[
+          Icon(
+            Icons.photo_outlined,
+            size: 34,
+            color: scheme.onSurfaceVariant,
+          ),
+          const SizedBox(height: 8),
+          Text(
+            'No media visible yet',
+            style: Theme.of(context).textTheme.titleSmall,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            'Check album selection and photo permissions.',
+            style: Theme.of(context).textTheme.bodySmall,
+            textAlign: TextAlign.center,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TimelineLoadingState extends StatelessWidget {
+  const _TimelineLoadingState();
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 28, horizontal: 18),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: const Center(
+        child: SizedBox(
+          width: 20,
+          height: 20,
+          child: CircularProgressIndicator(strokeWidth: 2),
+        ),
+      ),
+    );
+  }
+}
+
+class _PermissionDeniedState extends StatelessWidget {
+  const _PermissionDeniedState({
+    required this.onGrantPermission,
+    required this.onOpenSettings,
+  });
+
+  final VoidCallback onGrantPermission;
+  final VoidCallback onOpenSettings;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      decoration: BoxDecoration(
+        color: scheme.tertiaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        children: <Widget>[
+          Icon(
+            Icons.no_photography_outlined,
+            color: scheme.onTertiaryContainer,
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'Media permission is required to load your gallery.',
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: <Widget>[
+              FilledButton(
+                onPressed: onGrantPermission,
+                child: const Text('Grant permission'),
+              ),
+              OutlinedButton(
+                onPressed: onOpenSettings,
+                child: const Text('Open settings'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _LimitedAccessEmptyState extends StatelessWidget {
+  const _LimitedAccessEmptyState({
+    required this.onManageSelectedPhotos,
+    required this.onAllowAllPhotos,
+    required this.onRetry,
+  });
+
+  final VoidCallback onManageSelectedPhotos;
+  final VoidCallback onAllowAllPhotos;
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      decoration: BoxDecoration(
+        color: scheme.secondaryContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        children: <Widget>[
+          Icon(Icons.filter_1_outlined, color: scheme.onSecondaryContainer),
+          const SizedBox(height: 8),
+          const Text(
+            'Selected Photos permission is active, but no photos are selected.',
+            textAlign: TextAlign.center,
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            alignment: WrapAlignment.center,
+            children: <Widget>[
+              FilledButton(
+                onPressed: onManageSelectedPhotos,
+                child: const Text('Manage selected photos'),
+              ),
+              OutlinedButton(
+                onPressed: onAllowAllPhotos,
+                child: const Text('Allow all photos'),
+              ),
+              TextButton(onPressed: onRetry, child: const Text('Retry')),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TimelineErrorState extends StatelessWidget {
+  const _TimelineErrorState({required this.onRetry});
+
+  final VoidCallback onRetry;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.symmetric(vertical: 24, horizontal: 16),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        children: <Widget>[
+          Icon(Icons.error_outline, color: scheme.onErrorContainer),
+          const SizedBox(height: 8),
+          const Text('Gallery failed to load.'),
+          const SizedBox(height: 8),
+          FilledButton(onPressed: onRetry, child: const Text('Retry')),
+        ],
+      ),
+    );
+  }
+}
+
+class _MediaGridTile extends StatelessWidget {
+  const _MediaGridTile({
+    required this.item,
+    required this.controller,
+    this.status,
+  });
+
+  final BackupItem item;
+  final DashboardController controller;
   final JobStatus? status;
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AssetEntity? asset = item.local?.asset;
+    final CloudMediaRef? cloud = item.cloud;
+    final String heroTag = 'media:${item.id}';
+
+    Widget preview;
+    if (asset != null) {
+      preview = _LocalAssetPreview(
+        key: ValueKey<String>(asset.id),
+        asset: asset,
+      );
+    } else if (cloud != null) {
+      preview = FutureBuilder<Uint8List?>(
+        future: controller.loadCloudPreview(cloud.document),
+        builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
+          if (snapshot.hasData && snapshot.data != null) {
+            return Image.memory(
+              snapshot.data!,
+              fit: BoxFit.cover,
+              errorBuilder: (_, _, _) => _buildMissingPreviewTile(
+                color: scheme.surfaceContainer,
+                icon: Icons.cloud_off,
+              ),
+            );
+          }
+          return Container(
+            decoration: BoxDecoration(color: scheme.surfaceContainer),
+            child: Icon(Icons.cloud, color: scheme.onSurfaceVariant),
+          );
+        },
+      );
+    } else {
+      preview = _buildMissingPreviewTile();
+    }
+
     return Stack(
       fit: StackFit.expand,
       children: <Widget>[
-        FutureBuilder<Uint8List?>(
-          future: asset.thumbnailDataWithSize(const ThumbnailSize.square(200)),
-          builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
-            if (snapshot.hasData && snapshot.data != null) {
-              return ClipRRect(
-                borderRadius: BorderRadius.circular(10),
-                child: Image.memory(snapshot.data!, fit: BoxFit.cover),
-              );
-            }
-            return Container(
-              decoration: BoxDecoration(
-                color: Colors.grey.shade200,
-                borderRadius: BorderRadius.circular(10),
-              ),
-            );
-          },
-        ),
-        if (asset.type == AssetType.video)
-          const Center(
-            child: Icon(Icons.play_circle_outline, color: Colors.white, size: 28),
+        Hero(tag: heroTag, child: preview),
+        if (item.isVideo)
+          Center(
+            child: Icon(
+              Icons.play_circle_outline,
+              color: scheme.onPrimary,
+              size: 28,
+            ),
           ),
         Positioned(
-          top: 4,
-          right: 4,
-          child: _StatusIndicator(status: status),
+          top: 5,
+          right: 5,
+          child: _StatusIndicator(
+            status: status,
+            isCloudOnly: item.origin == BackupItemOrigin.cloud,
+          ),
         ),
       ],
     );
@@ -348,35 +1066,40 @@ class _MediaGridItem extends StatelessWidget {
 }
 
 class _StatusIndicator extends StatelessWidget {
-  const _StatusIndicator({this.status});
+  const _StatusIndicator({this.status, this.isCloudOnly = false});
 
   final JobStatus? status;
+  final bool isCloudOnly;
 
   @override
   Widget build(BuildContext context) {
-    IconData icon = Icons.cloud_off;
-    Color color = Colors.white.withValues(alpha: 0.7);
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    IconData icon = Icons.photo;
+    Color color = scheme.onSurface;
 
-    if (status == JobStatus.succeeded) {
-      icon = Icons.check_circle;
-      color = Colors.green;
+    if (isCloudOnly) {
+      icon = Icons.cloud_done;
+      color = scheme.secondary;
+    } else if (status == JobStatus.succeeded) {
+      icon = Icons.cloud_done;
+      color = scheme.tertiary;
     } else if (status == JobStatus.uploading) {
       icon = Icons.cloud_upload;
-      color = Colors.blue;
+      color = scheme.primary;
     } else if (status == JobStatus.queued) {
       icon = Icons.access_time;
-      color = Colors.orange;
+      color = scheme.secondary;
     } else if (status == JobStatus.failed) {
       icon = Icons.error;
-      color = Colors.red;
+      color = scheme.error;
     } else if (status == JobStatus.paused) {
       icon = Icons.pause_circle_filled;
-      color = Colors.grey;
+      color = scheme.onSurfaceVariant;
     }
 
     return Container(
       decoration: BoxDecoration(
-        color: Colors.black26,
+        color: scheme.surface.withValues(alpha: 0.7),
         borderRadius: BorderRadius.circular(12),
       ),
       child: Icon(icon, color: color, size: 18),
@@ -384,11 +1107,300 @@ class _StatusIndicator extends StatelessWidget {
   }
 }
 
-class _MediaViewer extends StatefulWidget {
-  const _MediaViewer({required this.asset, required this.controller});
+class _MonthBucket {
+  const _MonthBucket({
+    required this.label,
+    required this.days,
+    required this.startIndex,
+  });
+
+  final String label;
+  final List<_DayBucket> days;
+  final int startIndex;
+}
+
+class _DayBucket {
+  const _DayBucket({
+    required this.label,
+    required this.items,
+    required this.startIndex,
+  });
+
+  final String label;
+  final List<BackupItem> items;
+  final int startIndex;
+}
+
+class _MonthHeaderDelegate extends SliverPersistentHeaderDelegate {
+  const _MonthHeaderDelegate({required this.label});
+
+  final String label;
+
+  @override
+  double get minExtent => 36;
+
+  @override
+  double get maxExtent => 36;
+
+  @override
+  Widget build(
+    BuildContext context,
+    double shrinkOffset,
+    bool overlapsContent,
+  ) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    return Container(
+      color: scheme.surfaceContainer.withValues(alpha: 0.94),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      alignment: Alignment.centerLeft,
+      child: Text(
+        label,
+        style: Theme.of(context).textTheme.titleSmall?.copyWith(
+          fontWeight: FontWeight.w700,
+          color: scheme.onSurface,
+        ),
+      ),
+    );
+  }
+
+  @override
+  bool shouldRebuild(covariant _MonthHeaderDelegate oldDelegate) {
+    return label != oldDelegate.label;
+  }
+}
+
+class _LocalThumbCache {
+  static const int _maxEntries = 420;
+  static const ThumbnailSize _thumbSize = ThumbnailSize.square(160);
+
+  static final LinkedHashMap<String, Uint8List> _bytesById =
+      LinkedHashMap<String, Uint8List>();
+  static final Map<String, Future<Uint8List?>> _inFlight =
+      <String, Future<Uint8List?>>{};
+
+  static Future<Uint8List?> load(AssetEntity asset) {
+    final String key = asset.id;
+    final Uint8List? cached = _bytesById[key];
+    if (cached != null) {
+      _bytesById.remove(key);
+      _bytesById[key] = cached;
+      return Future<Uint8List?>.value(cached);
+    }
+
+    return _inFlight.putIfAbsent(key, () async {
+      try {
+        final Uint8List? bytes = await asset
+            .thumbnailDataWithSize(_thumbSize, quality: 70)
+            .timeout(const Duration(milliseconds: 900));
+        if (bytes != null && bytes.isNotEmpty) {
+          _bytesById[key] = bytes;
+          while (_bytesById.length > _maxEntries) {
+            _bytesById.remove(_bytesById.keys.first);
+          }
+          return bytes;
+        }
+      } catch (_) {}
+      return null;
+    }).whenComplete(() {
+      _inFlight.remove(key);
+    });
+  }
+}
+
+class _LocalAssetPreview extends StatefulWidget {
+  const _LocalAssetPreview({required this.asset, super.key});
 
   final AssetEntity asset;
-  final AppController controller;
+
+  @override
+  State<_LocalAssetPreview> createState() => _LocalAssetPreviewState();
+}
+
+class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
+  late Future<Uint8List?> _future;
+
+  @override
+  void initState() {
+    super.initState();
+    _future = _LocalThumbCache.load(widget.asset);
+  }
+
+  @override
+  void didUpdateWidget(covariant _LocalAssetPreview oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.asset.id != widget.asset.id) {
+      _future = _LocalThumbCache.load(widget.asset);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<Uint8List?>(
+      future: _future,
+      builder: (BuildContext context, AsyncSnapshot<Uint8List?> snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          final ColorScheme scheme = Theme.of(context).colorScheme;
+          return Container(
+            color: scheme.surfaceContainer,
+            child: const Center(
+              child: SizedBox(
+                width: 16,
+                height: 16,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          );
+        }
+
+        final Uint8List? bytes = snapshot.data;
+        if (bytes != null && bytes.isNotEmpty) {
+          return Image.memory(
+            bytes,
+            fit: BoxFit.cover,
+            filterQuality: FilterQuality.low,
+            errorBuilder: (_, _, _) => _buildMissingPreviewTile(),
+          );
+        }
+
+        return _buildMissingPreviewTile();
+      },
+    );
+  }
+}
+
+Widget _buildMissingPreviewTile({
+  Color? color,
+  IconData icon = Icons.broken_image_outlined,
+}) {
+  return Container(
+    color: color ?? const Color(0x33000000),
+    child: Icon(icon, color: Colors.black54),
+  );
+}
+
+class _CloudViewer extends StatefulWidget {
+  const _CloudViewer({required this.item, required this.controller});
+
+  final BackupItem item;
+  final DashboardController controller;
+
+  @override
+  State<_CloudViewer> createState() => _CloudViewerState();
+}
+
+class _CloudViewerState extends State<_CloudViewer> {
+  Uint8List? _bytes;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    final CloudMediaRef? cloud = widget.item.cloud;
+    if (cloud == null) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loading = false;
+      });
+      return;
+    }
+    try {
+      final Uint8List? bytes = await widget.controller.loadCloudPreview(
+        cloud.document,
+      );
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _bytes = bytes;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) {
+        return;
+      }
+      setState(() {
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _download() async {
+    final CloudMediaRef? cloud = widget.item.cloud;
+    if (cloud == null) {
+      return;
+    }
+    await widget.controller.downloadCloudItem(cloud.document);
+    if (!mounted) {
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(content: Text('Downloaded from Telegram cloud')),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final CloudMediaRef? cloud = widget.item.cloud;
+    final String heroTag = 'media:${widget.item.id}';
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        backgroundColor: Colors.black,
+        foregroundColor: Colors.white,
+        title: Text(
+          cloud == null || cloud.fileName.isEmpty ? 'Cloud item' : cloud.fileName,
+          style: const TextStyle(color: Colors.white),
+        ),
+        actions: <Widget>[
+          IconButton(
+            icon: const Icon(Icons.download_outlined),
+            onPressed: cloud == null ? null : _download,
+            tooltip: 'Download original',
+          ),
+        ],
+      ),
+      body: Center(
+        child: _loading
+            ? const CircularProgressIndicator(color: Colors.white)
+            : cloud == null
+            ? const Text(
+                'Cloud item is unavailable',
+                style: TextStyle(color: Colors.white),
+              )
+            : _bytes == null
+            ? const Text(
+                'Could not load cloud preview',
+                style: TextStyle(color: Colors.white),
+              )
+            : InteractiveViewer(
+                minScale: 0.5,
+                maxScale: 4,
+                child: Hero(
+                  tag: heroTag,
+                  child: Image.memory(_bytes!, fit: BoxFit.contain),
+                ),
+              ),
+      ),
+    );
+  }
+}
+
+class _MediaViewer extends StatefulWidget {
+  const _MediaViewer({
+    required this.asset,
+    required this.controller,
+    this.heroTag,
+  });
+
+  final AssetEntity asset;
+  final DashboardController controller;
+  final String? heroTag;
 
   @override
   State<_MediaViewer> createState() => _MediaViewerState();
@@ -407,10 +1419,20 @@ class _MediaViewerState extends State<_MediaViewer> {
 
   Future<void> _loadMedia() async {
     try {
-      final Uint8List? data = await widget.asset.thumbnailDataWithSize(
-        const ThumbnailSize(1200, 1200),
-        quality: 90,
+      Uint8List? data;
+      try {
+        data = await widget.asset
+            .thumbnailDataWithSize(
+              const ThumbnailSize(1200, 1200),
+              quality: 90,
+            )
+            .timeout(const Duration(seconds: 3));
+      } catch (_) {}
+      data ??= await widget.asset.originBytes.timeout(
+        const Duration(seconds: 3),
+        onTimeout: () => null,
       );
+
       if (!mounted) {
         return;
       }
@@ -434,7 +1456,7 @@ class _MediaViewerState extends State<_MediaViewer> {
     });
 
     try {
-      final file = await widget.asset.file;
+      final File? file = await widget.asset.file;
       if (file == null) {
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(
@@ -447,8 +1469,9 @@ class _MediaViewerState extends State<_MediaViewer> {
       final BackupCandidate candidate = BackupCandidate(
         localId: widget.asset.id,
         uri: file.path,
-        mediaType:
-            widget.asset.type == AssetType.video ? MediaType.video : MediaType.photo,
+        mediaType: widget.asset.type == AssetType.video
+            ? MediaType.video
+            : MediaType.photo,
         sizeBytes: await file.length(),
         createdAt: widget.asset.createDateTime,
         sha256: '',
@@ -456,15 +1479,15 @@ class _MediaViewerState extends State<_MediaViewer> {
 
       await widget.controller.uploadSingleItem(candidate);
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Backup started')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('Backup started')));
       }
     } catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Backup failed: $e')),
-        );
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(SnackBar(content: Text('Backup failed: $e')));
       }
     } finally {
       if (mounted) {
@@ -507,15 +1530,20 @@ class _MediaViewerState extends State<_MediaViewer> {
         child: _isLoading
             ? const CircularProgressIndicator(color: Colors.white)
             : _imageData != null
-                ? InteractiveViewer(
-                    minScale: 0.5,
-                    maxScale: 4,
-                    child: Image.memory(_imageData!, fit: BoxFit.contain),
-                  )
-                : const Text(
-                    'Could not load media',
-                    style: TextStyle(color: Colors.white),
-                  ),
+            ? InteractiveViewer(
+                minScale: 0.5,
+                maxScale: 4,
+                child: widget.heroTag == null
+                    ? Image.memory(_imageData!, fit: BoxFit.contain)
+                    : Hero(
+                        tag: widget.heroTag!,
+                        child: Image.memory(_imageData!, fit: BoxFit.contain),
+                      ),
+              )
+            : const Text(
+                'Could not load media',
+                style: TextStyle(color: Colors.white),
+              ),
       ),
     );
   }

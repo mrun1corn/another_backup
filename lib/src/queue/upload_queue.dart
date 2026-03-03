@@ -96,11 +96,7 @@ class UploadQueue {
          OR (size_bytes = ? AND created_at_ms = ?)
       LIMIT 1;
       ''',
-      <Object?>[
-        localId,
-        sizeBytes,
-        createdAt.millisecondsSinceEpoch,
-      ],
+      <Object?>[localId, sizeBytes, createdAt.millisecondsSinceEpoch],
     );
     return rows.isNotEmpty;
   }
@@ -123,15 +119,15 @@ class UploadQueue {
             ? localIds.length
             : i + _statusQueryChunkSize,
       );
-      final String placeholders = List<String>.filled(chunk.length, '?').join(',');
-      final List<Map<String, Object?>> rows = await db.rawQuery(
-        '''
+      final String placeholders = List<String>.filled(
+        chunk.length,
+        '?',
+      ).join(',');
+      final List<Map<String, Object?>> rows = await db.rawQuery('''
         SELECT local_id, status, updated_at_ms
         FROM upload_jobs
         WHERE local_id IN ($placeholders);
-        ''',
-        chunk.cast<Object?>(),
-      );
+        ''', chunk.cast<Object?>());
 
       for (final Map<String, Object?> row in rows) {
         final String? localId = row['local_id'] as String?;
@@ -160,6 +156,45 @@ class UploadQueue {
           in latest.entries)
         e.key: e.value.status,
     };
+  }
+
+  Future<Map<String, UploadJob>> getJobsByLocalIds(
+    List<String> localIds,
+  ) async {
+    if (localIds.isEmpty) {
+      return <String, UploadJob>{};
+    }
+
+    final Database db = await _database.instance;
+    final Map<String, UploadJob> latest = <String, UploadJob>{};
+
+    for (int i = 0; i < localIds.length; i += _statusQueryChunkSize) {
+      final List<String> chunk = localIds.sublist(
+        i,
+        i + _statusQueryChunkSize > localIds.length
+            ? localIds.length
+            : i + _statusQueryChunkSize,
+      );
+      final String placeholders = List<String>.filled(
+        chunk.length,
+        '?',
+      ).join(',');
+      final List<Map<String, Object?>> rows = await db.rawQuery('''
+        SELECT *
+        FROM upload_jobs
+        WHERE local_id IN ($placeholders);
+        ''', chunk.cast<Object?>());
+
+      for (final Map<String, Object?> row in rows) {
+        final UploadJob job = UploadJob.fromDbMap(row);
+        final UploadJob? existing = latest[job.localId];
+        if (existing == null || job.updatedAt.isAfter(existing.updatedAt)) {
+          latest[job.localId] = job;
+        }
+      }
+    }
+
+    return latest;
   }
 
   Future<UploadJob?> claimNextJob() async {
