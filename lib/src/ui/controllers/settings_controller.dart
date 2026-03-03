@@ -57,8 +57,9 @@ class SettingsController extends ChangeNotifier {
   Future<void> initialize() async {
     _setLoading(true);
     try {
-      _settings = await _services.settingsStore.loadSettings();
-      _authState = await _services.telegramGateway.getAuthState();
+      _settings = await _services.settingsPolicyRepository.load();
+      await _services.authController.refresh();
+      _authState = _services.authController.state;
       _jobsSubscription = _services.uploadQueue.watchJobs().listen((UploadJobState s) {
         _jobState = s;
       });
@@ -81,8 +82,9 @@ class SettingsController extends ChangeNotifier {
   }
 
   Future<void> _refreshFromSources() async {
-    _settings = await _services.settingsStore.loadSettings();
-    _authState = await _services.telegramGateway.getAuthState();
+    _settings = await _services.settingsPolicyRepository.load();
+    await _services.authController.refresh();
+    _authState = _services.authController.state;
     onAuthChanged?.call(_authState);
     onSettingsChanged?.call(_settings);
     notifyListeners();
@@ -96,7 +98,7 @@ class SettingsController extends ChangeNotifier {
 
     _setLoading(true);
     try {
-      _authState = await _services.telegramGateway.startLogin(phone.trim());
+      _authState = await _services.authController.startLogin(phone.trim());
       _setUiStatus(UiStatusKind.info, 'Verification code sent.', notifyNow: false);
       onAuthChanged?.call(_authState);
     } on TelegramGatewayException catch (error) {
@@ -109,8 +111,7 @@ class SettingsController extends ChangeNotifier {
   Future<void> submitCode(String code) async {
     _setLoading(true);
     try {
-      await _services.telegramGateway.submitCode(code.trim());
-      _authState = await _services.telegramGateway.getAuthState();
+      _authState = await _services.authController.submitCode(code.trim());
       onAuthChanged?.call(_authState);
       if (_authState.stage == AuthStage.awaitingPassword) {
         _setUiStatus(
@@ -135,8 +136,7 @@ class SettingsController extends ChangeNotifier {
   Future<void> submitPassword(String password) async {
     _setLoading(true);
     try {
-      await _services.telegramGateway.submitPassword(password);
-      _authState = await _services.telegramGateway.getAuthState();
+      _authState = await _services.authController.submitPassword(password);
       onAuthChanged?.call(_authState);
       _setUiStatus(UiStatusKind.success, 'Authenticated.', notifyNow: false);
       if (onSyncRequested != null) {
@@ -153,8 +153,7 @@ class SettingsController extends ChangeNotifier {
   Future<void> logout() async {
     _setLoading(true);
     try {
-      await _services.telegramGateway.logout();
-      _authState = await _services.telegramGateway.getAuthState();
+      _authState = await _services.authController.logout();
       _shouldPromptRestore = false;
       _setUiStatus(UiStatusKind.info, 'Logged out.', notifyNow: false);
       onAuthChanged?.call(_authState);
@@ -169,7 +168,7 @@ class SettingsController extends ChangeNotifier {
     _setLoading(true);
     try {
       _settings = next;
-      await _services.settingsStore.saveSettings(next);
+      await _services.settingsPolicyRepository.save(next);
       if (next.autoBackupEnabled) {
         await _services.backgroundScheduler.schedulePeriodicTask();
       } else {

@@ -137,12 +137,13 @@ class DashboardController extends ChangeNotifier {
   ConstraintHint? get activeConstraintHint => _activeConstraintHint;
 
   Future<void> initialize() async {
-    _settings = await _services.settingsStore.loadSettings();
+    _settings = await _services.settingsPolicyRepository.load();
     _mediaCursor = MediaCursor.fromJsonString(
       await _services.settingsStore.loadMediaCursor(),
     );
     _lastSmartSyncAt = await _services.settingsStore.loadLastSmartSyncAt();
-    _authState = await _services.telegramGateway.getAuthState();
+    await _services.authController.refresh();
+    _authState = _services.authController.state;
     _workflowState = _authState.isAuthorized
         ? SmartWorkflowState.idle
         : SmartWorkflowState.authRequired;
@@ -182,7 +183,8 @@ class DashboardController extends ChangeNotifier {
   }
 
   Future<void> refreshAuthState() async {
-    _authState = await _services.telegramGateway.getAuthState();
+    await _services.authController.refresh();
+    _authState = _services.authController.state;
     if (!_authState.isAuthorized) {
       _workflowState = SmartWorkflowState.authRequired;
     }
@@ -190,7 +192,7 @@ class DashboardController extends ChangeNotifier {
   }
 
   Future<void> refreshSettings() async {
-    _settings = await _services.settingsStore.loadSettings();
+    _settings = await _services.settingsPolicyRepository.load();
     notifyListeners();
   }
 
@@ -240,7 +242,11 @@ class DashboardController extends ChangeNotifier {
 
     try {
       final int maxLocalAssets = userInitiated ? 3000 : 800;
-      final SmartSyncResult result = await _services.backupCoordinator.smartSync(
+      final SmartSyncResult result = await _services.syncOrchestrator.runSmartSync(
+        trigger: userInitiated
+            ? SyncTrigger.userInitiated
+            : SyncTrigger.appResume,
+        userInitiated: userInitiated,
         maxLocalAssets: maxLocalAssets,
         scanTargetHint: scanTarget,
         onProgress: _onSmartSyncProgress,
@@ -580,7 +586,7 @@ class DashboardController extends ChangeNotifier {
     try {
       final int enqueued = await _services.uploadQueue.enqueueSingle(candidate);
       if (enqueued > 0) {
-        await _services.backupCoordinator.processQueue(ignoreConstraints: true);
+        await _services.syncOrchestrator.processQueue(ignoreConstraints: true);
       }
       _setUiStatus(
         UiStatusKind.info,
@@ -608,7 +614,7 @@ class DashboardController extends ChangeNotifier {
   Future<void> disableRequireChargingPolicy() async {
     final BackupSettings next = _settings.copyWith(requireCharging: false);
     _settings = next;
-    await _services.settingsStore.saveSettings(next);
+    await _services.settingsPolicyRepository.save(next);
     _constraintPromptDismissed = false;
     unawaited(maybeRunAutoSmartSync(force: true));
     notifyListeners();
@@ -680,7 +686,7 @@ class DashboardController extends ChangeNotifier {
     if (candidates.isNotEmpty) {
       queued = await _services.uploadQueue.enqueue(candidates);
       if (queued > 0) {
-        await _services.backupCoordinator.processQueue(ignoreConstraints: false);
+        await _services.syncOrchestrator.processQueue(ignoreConstraints: false);
       }
     }
 

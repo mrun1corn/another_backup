@@ -453,7 +453,6 @@ class _HomePageState extends State<HomePage> {
           _MonthBucket(
             label: activeLabel!,
             days: dayBuckets,
-            startIndex: startIndex,
           ),
         );
         activeKey = key;
@@ -467,7 +466,7 @@ class _HomePageState extends State<HomePage> {
     if (activeLabel != null && activeItems.isNotEmpty) {
       final List<_DayBucket> dayBuckets = _buildDayBuckets(activeItems, startIndex);
       buckets.add(
-        _MonthBucket(label: activeLabel, days: dayBuckets, startIndex: startIndex),
+        _MonthBucket(label: activeLabel, days: dayBuckets),
       );
     }
     return buckets;
@@ -1025,6 +1024,7 @@ class _MediaGridTile extends StatelessWidget {
               snapshot.data!,
               fit: BoxFit.cover,
               errorBuilder: (_, _, _) => _buildMissingPreviewTile(
+                context,
                 color: scheme.surfaceContainer,
                 icon: Icons.cloud_off,
               ),
@@ -1037,7 +1037,7 @@ class _MediaGridTile extends StatelessWidget {
         },
       );
     } else {
-      preview = _buildMissingPreviewTile();
+      preview = _buildMissingPreviewTile(context);
     }
 
     return Stack(
@@ -1111,12 +1111,10 @@ class _MonthBucket {
   const _MonthBucket({
     required this.label,
     required this.days,
-    required this.startIndex,
   });
 
   final String label;
   final List<_DayBucket> days;
-  final int startIndex;
 }
 
 class _DayBucket {
@@ -1258,23 +1256,25 @@ class _LocalAssetPreviewState extends State<_LocalAssetPreview> {
             bytes,
             fit: BoxFit.cover,
             filterQuality: FilterQuality.low,
-            errorBuilder: (_, _, _) => _buildMissingPreviewTile(),
+            errorBuilder: (_, _, _) => _buildMissingPreviewTile(context),
           );
         }
 
-        return _buildMissingPreviewTile();
+        return _buildMissingPreviewTile(context);
       },
     );
   }
 }
 
-Widget _buildMissingPreviewTile({
+Widget _buildMissingPreviewTile(
+  BuildContext context, {
   Color? color,
   IconData icon = Icons.broken_image_outlined,
 }) {
+  final ColorScheme scheme = Theme.of(context).colorScheme;
   return Container(
-    color: color ?? const Color(0x33000000),
-    child: Icon(icon, color: Colors.black54),
+    color: color ?? scheme.surfaceContainerHigh,
+    child: Icon(icon, color: scheme.onSurfaceVariant),
   );
 }
 
@@ -1346,16 +1346,23 @@ class _CloudViewerState extends State<_CloudViewer> {
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Color viewerBg = scheme.surface;
+    final Color viewerFg = scheme.onSurface;
+    final Color appBarBg = Color.alphaBlend(
+      scheme.surface.withValues(alpha: 0.94),
+      viewerBg,
+    );
     final CloudMediaRef? cloud = widget.item.cloud;
     final String heroTag = 'media:${widget.item.id}';
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: viewerBg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: appBarBg,
+        foregroundColor: viewerFg,
         title: Text(
           cloud == null || cloud.fileName.isEmpty ? 'Cloud item' : cloud.fileName,
-          style: const TextStyle(color: Colors.white),
+          style: TextStyle(color: viewerFg),
         ),
         actions: <Widget>[
           IconButton(
@@ -1367,16 +1374,16 @@ class _CloudViewerState extends State<_CloudViewer> {
       ),
       body: Center(
         child: _loading
-            ? const CircularProgressIndicator(color: Colors.white)
+            ? CircularProgressIndicator(color: scheme.primary)
             : cloud == null
-            ? const Text(
+            ? Text(
                 'Cloud item is unavailable',
-                style: TextStyle(color: Colors.white),
+                style: TextStyle(color: viewerFg),
               )
             : _bytes == null
-            ? const Text(
+            ? Text(
                 'Could not load cloud preview',
-                style: TextStyle(color: Colors.white),
+                style: TextStyle(color: viewerFg),
               )
             : InteractiveViewer(
                 minScale: 0.5,
@@ -1500,24 +1507,31 @@ class _MediaViewerState extends State<_MediaViewer> {
 
   @override
   Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final Color viewerBg = scheme.surface;
+    final Color viewerFg = scheme.onSurface;
+    final Color appBarBg = Color.alphaBlend(
+      scheme.surface.withValues(alpha: 0.94),
+      viewerBg,
+    );
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: viewerBg,
       appBar: AppBar(
-        backgroundColor: Colors.black,
-        foregroundColor: Colors.white,
+        backgroundColor: appBarBg,
+        foregroundColor: viewerFg,
         title: Text(
           widget.asset.createDateTime.toString().split('.').first,
-          style: const TextStyle(color: Colors.white),
+          style: TextStyle(color: viewerFg),
         ),
         actions: <Widget>[
           IconButton(
             icon: _isBackingUp
-                ? const SizedBox(
+                ? SizedBox(
                     width: 24,
                     height: 24,
                     child: CircularProgressIndicator(
                       strokeWidth: 2,
-                      color: Colors.white,
+                      color: scheme.primary,
                     ),
                   )
                 : const Icon(Icons.cloud_upload),
@@ -1528,7 +1542,7 @@ class _MediaViewerState extends State<_MediaViewer> {
       ),
       body: Center(
         child: _isLoading
-            ? const CircularProgressIndicator(color: Colors.white)
+            ? CircularProgressIndicator(color: scheme.primary)
             : _imageData != null
             ? InteractiveViewer(
                 minScale: 0.5,
@@ -1540,9 +1554,9 @@ class _MediaViewerState extends State<_MediaViewer> {
                         child: Image.memory(_imageData!, fit: BoxFit.contain),
                       ),
               )
-            : const Text(
+            : Text(
                 'Could not load media',
-                style: TextStyle(color: Colors.white),
+                style: TextStyle(color: viewerFg),
               ),
       ),
     );

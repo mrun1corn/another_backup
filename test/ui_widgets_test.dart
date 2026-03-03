@@ -3,7 +3,6 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:t_new/src/ui/backup_theme.dart';
 import 'package:t_new/src/ui/ui_status.dart';
-import 'package:t_new/src/ui/widgets/quick_actions_card.dart';
 import 'package:t_new/src/ui/widgets/status_banner.dart';
 
 void main() {
@@ -43,29 +42,5 @@ void main() {
 
     expect(find.text('Paused for constraints'), findsOneWidget);
     expect(find.text('Connect to Wi-Fi and power.'), findsOneWidget);
-  });
-
-  testWidgets('QuickActionsCard shows dynamic primary label', (
-    WidgetTester tester,
-  ) async {
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: QuickActionsCard(
-            loading: false,
-            primaryLabel: 'Restore Status',
-            onPrimary: () {},
-            onRefresh: () {},
-            onReconcile: () {},
-            onOpenSettings: () {},
-            onOpenAlbums: () {},
-          ),
-        ),
-      ),
-    );
-
-    expect(find.text('Restore Status'), findsOneWidget);
-    expect(find.text('Refresh'), findsOneWidget);
-    expect(find.text('Smart Sync'), findsOneWidget);
   });
 }

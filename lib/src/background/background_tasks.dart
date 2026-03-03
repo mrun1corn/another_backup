@@ -2,6 +2,7 @@ import 'package:flutter/widgets.dart';
 import 'package:workmanager/workmanager.dart';
 
 import '../bootstrap.dart';
+import '../core/models/backup_item.dart';
 
 const String periodicBackupTaskName = 'periodicTelegramBackup';
 const String periodicBackupUniqueName = 'periodicTelegramBackupUnique';
@@ -64,7 +65,8 @@ void callbackDispatcher() {
       final AppServices services = await AppServices.create();
       final DateTime startedAt = DateTime.now();
 
-      final sync = await services.backupCoordinator.smartSync(
+      final sync = await services.syncOrchestrator.runSmartSync(
+        trigger: SyncTrigger.periodic,
         uploadBatchSize: backgroundProcessBatchSize,
         maxUploadLoops: 6,
       );
