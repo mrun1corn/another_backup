@@ -183,6 +183,9 @@ class MediaIndexService {
     if (!permission.hasAccess) {
       return <LocalMediaRef>[];
     }
+    if (policy.selectedBackupAlbumIds.isEmpty) {
+      return <LocalMediaRef>[];
+    }
 
     final int pageLimit = deepScan ? deepPageLimit : quickPageLimit;
     final List<AssetPathEntity> paths = await _loadAssetPaths();
@@ -190,8 +193,22 @@ class MediaIndexService {
       (AssetPathEntity? p) => p?.isAll == true,
       orElse: () => null,
     );
-    final AssetPathEntity? target = allPath ?? (paths.isEmpty ? null : paths.first);
-    if (target == null) {
+    if (paths.isEmpty) {
+      return <LocalMediaRef>[];
+    }
+    final Map<String, AssetPathEntity> byId = <String, AssetPathEntity>{
+      for (final AssetPathEntity p in paths) p.id: p,
+    };
+    final Set<String> selectedIds = policy.selectedBackupAlbumIds.toSet();
+    final List<AssetPathEntity> targets = <AssetPathEntity>[
+      if (allPath != null && selectedIds.contains(allPath.id))
+        allPath
+      else
+        ...selectedIds
+            .map((String id) => byId[id])
+            .whereType<AssetPathEntity>(),
+    ];
+    if (targets.isEmpty) {
       return <LocalMediaRef>[];
     }
 
@@ -202,49 +219,48 @@ class MediaIndexService {
     int skippedSeen = 0;
     int skippedPolicy = 0;
 
-    int page = 0;
-    while (out.length < maxItems) {
-      final List<AssetEntity> assets = await target.getAssetListPaged(
-        page: page,
-        size: _pageSize,
-      );
-      if (assets.isEmpty) {
-        break;
-      }
-
-      for (final AssetEntity asset in assets) {
-        final bool unseen = !seen.contains(asset.id);
-        final bool inLookback = recentThreshold != null &&
-            !asset.createDateTime.isBefore(recentThreshold);
-        if (!unseen && !inLookback) {
-          skippedSeen += 1;
-          continue;
-        }
-
-        final MediaType? mediaType = _resolveMediaType(asset, policy);
-        if (mediaType == null) {
-          skippedPolicy += 1;
-          continue;
-        }
-
-        out.add(
-          LocalMediaRef(
-            localId: asset.id,
-            asset: asset,
-            createdAt: asset.createDateTime,
-            mediaType: mediaType,
-          ),
+    for (final AssetPathEntity target in targets) {
+      int page = 0;
+      while (out.length < maxItems && scannedPages < pageLimit) {
+        final List<AssetEntity> assets = await target.getAssetListPaged(
+          page: page,
+          size: _pageSize,
         );
-
-        if (out.length >= maxItems) {
+        if (assets.isEmpty) {
           break;
         }
-      }
 
-      page += 1;
-      scannedPages += 1;
-      if (page >= pageLimit) {
-        break;
+        for (final AssetEntity asset in assets) {
+          final bool unseen = seen.add(asset.id);
+          final bool inLookback = recentThreshold != null &&
+              !asset.createDateTime.isBefore(recentThreshold);
+          if (!unseen && !inLookback) {
+            skippedSeen += 1;
+            continue;
+          }
+
+          final MediaType? mediaType = _resolveMediaType(asset, policy);
+          if (mediaType == null) {
+            skippedPolicy += 1;
+            continue;
+          }
+
+          out.add(
+            LocalMediaRef(
+              localId: asset.id,
+              asset: asset,
+              createdAt: asset.createDateTime,
+              mediaType: mediaType,
+            ),
+          );
+
+          if (out.length >= maxItems) {
+            break;
+          }
+        }
+
+        page += 1;
+        scannedPages += 1;
       }
     }
 

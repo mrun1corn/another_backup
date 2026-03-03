@@ -242,6 +242,7 @@ class BackupSettings {
     required this.autoBackupEnabled,
     required this.includeVideos,
     required this.includePhotos,
+    required this.selectedBackupAlbumIds,
     required this.consentAccepted,
     required this.themePreference,
   });
@@ -253,6 +254,7 @@ class BackupSettings {
       autoBackupEnabled: false,
       includeVideos: true,
       includePhotos: true,
+      selectedBackupAlbumIds: <String>[],
       consentAccepted: false,
       themePreference: ThemePreference.system,
     );
@@ -274,6 +276,12 @@ class BackupSettings {
       autoBackupEnabled: raw['autoBackupEnabled'] as bool? ?? false,
       includeVideos: raw['includeVideos'] as bool? ?? true,
       includePhotos: raw['includePhotos'] as bool? ?? true,
+      selectedBackupAlbumIds:
+          (raw['selectedBackupAlbumIds'] as List<dynamic>? ?? const <dynamic>[])
+              .map((dynamic value) => value.toString())
+              .where((String value) => value.isNotEmpty)
+              .toSet()
+              .toList(growable: false),
       consentAccepted: raw['consentAccepted'] as bool? ?? false,
       themePreference: ThemePreferenceX.fromValue(
         raw['themePreference'] as String?,
@@ -286,6 +294,7 @@ class BackupSettings {
   final bool autoBackupEnabled;
   final bool includeVideos;
   final bool includePhotos;
+  final List<String> selectedBackupAlbumIds;
   final bool consentAccepted;
   final ThemePreference themePreference;
 
@@ -296,6 +305,7 @@ class BackupSettings {
       'autoBackupEnabled': autoBackupEnabled,
       'includeVideos': includeVideos,
       'includePhotos': includePhotos,
+      'selectedBackupAlbumIds': selectedBackupAlbumIds,
       'consentAccepted': consentAccepted,
       'themePreference': themePreference.value,
     });
@@ -307,6 +317,7 @@ class BackupSettings {
     bool? autoBackupEnabled,
     bool? includeVideos,
     bool? includePhotos,
+    List<String>? selectedBackupAlbumIds,
     bool? consentAccepted,
     ThemePreference? themePreference,
   }) {
@@ -316,6 +327,8 @@ class BackupSettings {
       autoBackupEnabled: autoBackupEnabled ?? this.autoBackupEnabled,
       includeVideos: includeVideos ?? this.includeVideos,
       includePhotos: includePhotos ?? this.includePhotos,
+      selectedBackupAlbumIds:
+          selectedBackupAlbumIds ?? this.selectedBackupAlbumIds,
       consentAccepted: consentAccepted ?? this.consentAccepted,
       themePreference: themePreference ?? this.themePreference,
     );

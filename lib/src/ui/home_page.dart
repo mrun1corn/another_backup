@@ -189,16 +189,53 @@ class _HomePageState extends State<HomePage> {
       context: context,
       showDragHandle: true,
       builder: (BuildContext context) {
-        return WorkflowStatusSheet(
-          state: controller.workflowState,
-          summary: controller.workflowSummary,
-          lastSmartSyncAt: controller.lastSmartSyncAt,
-          matched: controller.lastMatchedBackedUp,
-          uploaded: controller.lastUploadedSucceeded,
-          failed: controller.lastUploadedFailed,
-          onOpenSettings: () {
-            Navigator.of(context).pop();
-            _openSettings();
+        return ListenableBuilder(
+          listenable: controller,
+          builder: (BuildContext context, Widget? child) {
+            return WorkflowStatusSheet(
+              state: controller.workflowState,
+              summary: controller.workflowSummary,
+              progress: controller.syncProgress,
+              constraintHint: controller.activeConstraintHint,
+              lastSmartSyncAt: controller.lastSmartSyncAt,
+              matched: controller.lastMatchedBackedUp,
+              uploaded: controller.lastUploadedSucceeded,
+              failed: controller.lastUploadedFailed,
+              showRestoreCta: controller.shouldPromptRestore,
+              onRestoreNow: () {
+                Navigator.of(context).pop();
+                unawaited(controller.runRestoreNow());
+              },
+              onRestoreLater: () {
+                Navigator.of(context).pop();
+                controller.dismissRestorePrompt();
+              },
+              onSyncNow: () {
+                Navigator.of(context).pop();
+                unawaited(
+                  controller.maybeRunAutoSmartSync(
+                    force: true,
+                    userInitiated: true,
+                  ),
+                );
+              },
+              onOpenAlbums: () {
+                Navigator.of(context).pop();
+                unawaited(_showAlbumsBottomSheet());
+              },
+              onDisableRequireCharging: () {
+                Navigator.of(context).pop();
+                unawaited(controller.disableRequireChargingPolicy());
+              },
+              onAllowBackground: () {
+                Navigator.of(context).pop();
+                unawaited(controller.openSystemBatteryOptimizationSettings());
+              },
+              onOpenSettings: () {
+                Navigator.of(context).pop();
+                _openSettings();
+              },
+            );
           },
         );
       },
@@ -725,6 +762,8 @@ class _HomePageState extends State<HomePage> {
           ),
           WorkflowStatusIcon(
             state: controller.workflowState,
+            progress: controller.syncProgress,
+            constraintHint: controller.activeConstraintHint,
             onTap: _showWorkflowSheet,
           ),
           if (!_selectionMode)
@@ -768,36 +807,6 @@ class _HomePageState extends State<HomePage> {
                         ),
                       if (controller.lastUiEvent != null)
                         const SliverToBoxAdapter(child: SizedBox(height: 10)),
-                      SliverPadding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        sliver: SliverToBoxAdapter(
-                          child: _SyncHeroCard(
-                            summary: controller.workflowSummary,
-                            progress: controller.syncProgress,
-                            onSyncNow: () {
-                              controller.maybeRunAutoSmartSync(
-                                force: true,
-                                userInitiated: true,
-                              );
-                            },
-                            onAlbumsTap: _showAlbumsBottomSheet,
-                          ),
-                        ),
-                      ),
-                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
-                      SliverPadding(
-                        padding: const EdgeInsets.symmetric(horizontal: 12),
-                        sliver: SliverToBoxAdapter(
-                          child: _GalleryMetaBar(
-                            visible: timelineItems.length,
-                            local: controller.assets.length,
-                            hasMore: controller.hasMoreAssets,
-                            loading: controller.loadingMoreAssets,
-                            columns: _gridCrossAxisCount,
-                          ),
-                        ),
-                      ),
-                      const SliverToBoxAdapter(child: SizedBox(height: 10)),
                       if (controller.showBatteryOptimizationPrompt)
                         SliverPadding(
                           padding: const EdgeInsets.symmetric(horizontal: 12),
@@ -859,139 +868,6 @@ class _HomePageState extends State<HomePage> {
               ),
           ],
         ),
-      ),
-    );
-  }
-}
-
-class _SyncHeroCard extends StatelessWidget {
-  const _SyncHeroCard({
-    required this.summary,
-    required this.progress,
-    required this.onSyncNow,
-    required this.onAlbumsTap,
-  });
-
-  final String summary;
-  final SyncProgress progress;
-  final VoidCallback onSyncNow;
-  final VoidCallback onAlbumsTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final ThemeData theme = Theme.of(context);
-    final ColorScheme scheme = theme.colorScheme;
-    return Card(
-      elevation: 0,
-      color: scheme.primaryContainer,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              'Backup Workflow',
-              style: theme.textTheme.titleMedium?.copyWith(
-                color: scheme.onPrimaryContainer,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              summary,
-              style: theme.textTheme.bodyMedium?.copyWith(
-                color: scheme.onPrimaryContainer,
-              ),
-            ),
-            const SizedBox(height: 12),
-            LinearProgressIndicator(
-              value: progress.indeterminate ? null : progress.fraction,
-              minHeight: 8,
-              borderRadius: BorderRadius.circular(999),
-              backgroundColor: scheme.primary.withValues(alpha: 0.35),
-              valueColor: AlwaysStoppedAnimation<Color>(scheme.secondary),
-            ),
-            const SizedBox(height: 6),
-            Text(
-              progress.label,
-              style: theme.textTheme.bodySmall?.copyWith(
-                color: scheme.onPrimaryContainer.withValues(alpha: 0.85),
-              ),
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton.icon(
-                  onPressed: onSyncNow,
-                  icon: const Icon(Icons.sync),
-                  label: const Text('Sync now'),
-                ),
-                OutlinedButton.icon(
-                  style: OutlinedButton.styleFrom(
-                    side: BorderSide(color: scheme.outlineVariant),
-                    foregroundColor: scheme.onPrimaryContainer,
-                  ),
-                  onPressed: onAlbumsTap,
-                  icon: const Icon(Icons.collections_bookmark_outlined),
-                  label: const Text('Albums'),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _GalleryMetaBar extends StatelessWidget {
-  const _GalleryMetaBar({
-    required this.visible,
-    required this.local,
-    required this.hasMore,
-    required this.loading,
-    required this.columns,
-  });
-
-  final int visible;
-  final int local;
-  final bool hasMore;
-  final bool loading;
-  final int columns;
-
-  @override
-  Widget build(BuildContext context) {
-    final ColorScheme scheme = Theme.of(context).colorScheme;
-    final String tail = loading
-        ? 'loading...'
-        : hasMore
-        ? 'more available'
-        : 'fully loaded';
-
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: scheme.surfaceContainerHigh.withValues(alpha: 0.92),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: <Widget>[
-          Icon(
-            Icons.photo_library_outlined,
-            size: 18,
-            color: scheme.onSurfaceVariant,
-          ),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(
-              '$visible shown • $local local • $columns cols • $tail',
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ),
-        ],
       ),
     );
   }
@@ -1419,7 +1295,7 @@ class _MonthHeaderDelegate extends SliverPersistentHeaderDelegate {
   final String label;
 
   @override
-  double get minExtent => 36;
+  double get minExtent => 0;
 
   @override
   double get maxExtent => 36;
@@ -1431,15 +1307,21 @@ class _MonthHeaderDelegate extends SliverPersistentHeaderDelegate {
     bool overlapsContent,
   ) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
+    final double collapsedFraction = (shrinkOffset / maxExtent).clamp(0.0, 1.0);
+    final double height = maxExtent - shrinkOffset;
     return Container(
+      height: height,
       color: scheme.surfaceContainer.withValues(alpha: 0.94),
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       alignment: Alignment.centerLeft,
-      child: Text(
-        label,
-        style: Theme.of(context).textTheme.titleSmall?.copyWith(
-          fontWeight: FontWeight.w700,
-          color: scheme.onSurface,
+      child: Opacity(
+        opacity: collapsedFraction,
+        child: Text(
+          label,
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+            color: scheme.onSurface,
+          ),
         ),
       ),
     );

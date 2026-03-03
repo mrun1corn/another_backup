@@ -1,12 +1,25 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:photo_manager/photo_manager.dart';
 
 import '../../bootstrap.dart';
 import '../../core/models/backup_item.dart';
 import '../../domain/models.dart';
 import '../../telegram/telegram_gateway.dart';
 import '../ui_status.dart';
+
+class BackupAlbumOption {
+  const BackupAlbumOption({
+    required this.id,
+    required this.name,
+    required this.assetCount,
+  });
+
+  final String id;
+  final String name;
+  final int assetCount;
+}
 
 class SettingsController extends ChangeNotifier {
   SettingsController(
@@ -21,28 +34,16 @@ class SettingsController extends ChangeNotifier {
   final ValueChanged<BackupSettings>? onSettingsChanged;
   final Future<void> Function({bool force, bool userInitiated})? onSyncRequested;
 
-  StreamSubscription<UploadJobState>? _jobsSubscription;
-
   AuthState _authState = const AuthState(stage: AuthStage.loggedOut);
   BackupSettings _settings = BackupSettings.defaults();
-  UploadJobState _jobState = const UploadJobState(
-    jobs: <UploadJob>[],
-    queued: 0,
-    uploading: 0,
-    succeeded: 0,
-    failed: 0,
-    paused: 0,
-  );
 
   bool _loading = false;
   BackupUiEvent? _lastUiEvent;
-  bool _shouldPromptRestore = false;
 
   AuthState get authState => _authState;
   BackupSettings get settings => _settings;
   BackupUiEvent? get lastUiEvent => _lastUiEvent;
   bool get loading => _loading;
-  bool get shouldPromptRestore => _shouldPromptRestore;
   ThemeMode get themeMode {
     switch (_settings.themePreference) {
       case ThemePreference.light:
@@ -60,12 +61,7 @@ class SettingsController extends ChangeNotifier {
       _settings = await _services.settingsPolicyRepository.load();
       await _services.authController.refresh();
       _authState = _services.authController.state;
-      _jobsSubscription = _services.uploadQueue.watchJobs().listen((UploadJobState s) {
-        _jobState = s;
-      });
       await _services.uploadQueue.initialize();
-      await _detectRestorePrompt();
-      _setUiStatus(UiStatusKind.info, 'Ready', notifyNow: false);
       onAuthChanged?.call(_authState);
       onSettingsChanged?.call(_settings);
     } on TelegramGatewayException catch (error) {
@@ -125,7 +121,6 @@ class SettingsController extends ChangeNotifier {
           await onSyncRequested!(force: true, userInitiated: false);
         }
       }
-      await _detectRestorePrompt();
     } on TelegramGatewayException catch (error) {
       _setUiStatus(UiStatusKind.error, error.message, notifyNow: false);
     } finally {
@@ -142,7 +137,6 @@ class SettingsController extends ChangeNotifier {
       if (onSyncRequested != null) {
         await onSyncRequested!(force: true, userInitiated: false);
       }
-      await _detectRestorePrompt();
     } on TelegramGatewayException catch (error) {
       _setUiStatus(UiStatusKind.error, error.message, notifyNow: false);
     } finally {
@@ -154,7 +148,6 @@ class SettingsController extends ChangeNotifier {
     _setLoading(true);
     try {
       _authState = await _services.authController.logout();
-      _shouldPromptRestore = false;
       _setUiStatus(UiStatusKind.info, 'Logged out.', notifyNow: false);
       onAuthChanged?.call(_authState);
     } on TelegramGatewayException catch (error) {
@@ -185,6 +178,52 @@ class SettingsController extends ChangeNotifier {
     await updateSettings(_settings.copyWith(themePreference: pref));
   }
 
+  Future<List<BackupAlbumOption>> loadBackupAlbumOptions() async {
+    final permission = await _services.mediaPermissionService.getCurrent(
+      probeSelection: true,
+    );
+    if (!permission.hasAccess) {
+      return <BackupAlbumOption>[];
+    }
+
+    final List<AssetPathEntity> common = await PhotoManager.getAssetPathList(
+      type: RequestType.common,
+      hasAll: false,
+    );
+    final List<AssetPathEntity> albums = common
+        .where((AssetPathEntity p) => !p.isAll)
+        .toList(growable: false);
+    final List<BackupAlbumOption> options = <BackupAlbumOption>[];
+    for (final AssetPathEntity album in albums) {
+      final int count = await album.assetCountAsync;
+      options.add(
+        BackupAlbumOption(
+          id: album.id,
+          name: album.name,
+          assetCount: count < 0 ? 0 : count,
+        ),
+      );
+    }
+    options.sort((BackupAlbumOption a, BackupAlbumOption b) {
+      final int countCmp = b.assetCount.compareTo(a.assetCount);
+      if (countCmp != 0) {
+        return countCmp;
+      }
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return options;
+  }
+
+  Future<void> updateSelectedBackupAlbums(List<String> selectedAlbumIds) async {
+    final List<String> normalized = selectedAlbumIds
+        .where((String id) => id.trim().isNotEmpty)
+        .toSet()
+        .toList(growable: false);
+    await updateSettings(
+      _settings.copyWith(selectedBackupAlbumIds: normalized),
+    );
+  }
+
   Future<void> maybeRunAutoSmartSync({
     bool force = false,
     bool userInitiated = false,
@@ -200,11 +239,6 @@ class SettingsController extends ChangeNotifier {
     );
   }
 
-  void dismissRestorePrompt() {
-    _shouldPromptRestore = false;
-    notifyListeners();
-  }
-
   Future<void> clearLocalMetadata() async {
     _setLoading(true);
     try {
@@ -217,20 +251,6 @@ class SettingsController extends ChangeNotifier {
     } finally {
       _setLoading(false);
     }
-  }
-
-  Future<void> _detectRestorePrompt() async {
-    _shouldPromptRestore = false;
-    if (!_authState.isAuthorized || _jobState.jobs.isNotEmpty) {
-      return;
-    }
-    try {
-      final List<TelegramSavedMessageDocument> remote =
-          await _services.telegramGateway.listSavedMessageDocuments(limit: 1);
-      if (remote.isNotEmpty) {
-        _shouldPromptRestore = true;
-      }
-    } catch (_) {}
   }
 
   void _setLoading(bool value) {
@@ -256,7 +276,6 @@ class SettingsController extends ChangeNotifier {
 
   @override
   void dispose() {
-    _jobsSubscription?.cancel();
     super.dispose();
   }
 }

@@ -42,20 +42,27 @@ class PhotoManagerBackupScanner implements BackupScanner {
       );
     }
 
+    final Set<String> selectedAlbumIds = settings.selectedBackupAlbumIds.toSet();
+    if (selectedAlbumIds.isEmpty) {
+      return;
+    }
+
     final List<AssetPathEntity> paths = await PhotoManager.getAssetPathList(
       type: RequestType.common,
       hasAll: true,
     );
+    final Map<String, AssetPathEntity> byId = <String, AssetPathEntity>{
+      for (final AssetPathEntity p in paths) p.id: p,
+    };
+    final List<AssetPathEntity> pathsToScan = selectedAlbumIds
+        .map((String id) => byId[id])
+        .whereType<AssetPathEntity>()
+        .toList(growable: false);
+    if (pathsToScan.isEmpty) {
+      return;
+    }
 
-    // Prefer scanning the unified "All/Recent" path once.
-    // Scanning every album can duplicate the same assets many times.
-    final AssetPathEntity? allPath = paths.cast<AssetPathEntity?>().firstWhere(
-      (AssetPathEntity? path) => path?.isAll == true,
-      orElse: () => null,
-    );
-    final List<AssetPathEntity> pathsToScan = allPath == null
-        ? paths
-        : <AssetPathEntity>[allPath];
+    final Set<String> seenLocalIds = <String>{};
 
     for (final AssetPathEntity path in pathsToScan) {
       int page = 0;
@@ -71,6 +78,9 @@ class PhotoManagerBackupScanner implements BackupScanner {
 
         bool foundAssetAtOrAfterCheckpoint = false;
         for (final AssetEntity asset in assets) {
+          if (!seenLocalIds.add(asset.id)) {
+            continue;
+          }
           if (asset.createDateTime.isBefore(since)) {
             continue;
           }

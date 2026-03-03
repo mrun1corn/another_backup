@@ -74,6 +74,119 @@ class _SettingsPageState extends State<SettingsPage> {
     }
   }
 
+  Future<void> _openBackupAlbumPicker() async {
+    final SettingsController controller = widget.controller;
+    final List<BackupAlbumOption> options = await controller
+        .loadBackupAlbumOptions();
+    if (!mounted) {
+      return;
+    }
+
+    final Set<String> selected = controller.settings.selectedBackupAlbumIds.toSet();
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      builder: (BuildContext context) {
+        return StatefulBuilder(
+          builder: (BuildContext context, StateSetter setSheetState) {
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: <Widget>[
+                    Text(
+                      'Backup Albums',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    const SizedBox(height: 6),
+                    Text(
+                      'Select albums to include in backup. Default is none selected.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: <Widget>[
+                        OutlinedButton(
+                          onPressed: () => setSheetState(selected.clear),
+                          child: const Text('Deselect all'),
+                        ),
+                        OutlinedButton(
+                          onPressed: options.isEmpty
+                              ? null
+                              : () => setSheetState(() {
+                                  selected
+                                    ..clear()
+                                    ..addAll(
+                                      options.map((BackupAlbumOption o) => o.id),
+                                    );
+                                }),
+                          child: const Text('Select all'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                    Flexible(
+                      child: options.isEmpty
+                          ? const Center(
+                              child: Padding(
+                                padding: EdgeInsets.all(12),
+                                child: Text('No albums available.'),
+                              ),
+                            )
+                          : ListView.builder(
+                              shrinkWrap: true,
+                              itemCount: options.length,
+                              itemBuilder: (BuildContext context, int index) {
+                                final BackupAlbumOption option = options[index];
+                                final bool isSelected = selected.contains(option.id);
+                                return CheckboxListTile(
+                                  value: isSelected,
+                                  dense: true,
+                                  controlAffinity:
+                                      ListTileControlAffinity.leading,
+                                  title: Text(option.name),
+                                  subtitle: Text('${option.assetCount} items'),
+                                  onChanged: (bool? value) {
+                                    setSheetState(() {
+                                      if (value == true) {
+                                        selected.add(option.id);
+                                      } else {
+                                        selected.remove(option.id);
+                                      }
+                                    });
+                                  },
+                                );
+                              },
+                            ),
+                    ),
+                    const SizedBox(height: 8),
+                    FilledButton(
+                      onPressed: () async {
+                        await controller.updateSelectedBackupAlbums(
+                          selected.toList(growable: false),
+                        );
+                        if (context.mounted) {
+                          Navigator.of(context).pop();
+                        }
+                      },
+                      child: Text('Save (${selected.length} selected)'),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final SettingsController controller = widget.controller;
@@ -120,19 +233,6 @@ class _SettingsPageState extends State<SettingsPage> {
                 },
               ),
               const SizedBox(height: 12),
-              if (controller.shouldPromptRestore) ...<Widget>[
-                _RestorePromptCard(
-                  loading: controller.loading,
-                  onRestoreNow: () {
-                    controller.maybeRunAutoSmartSync(
-                      force: true,
-                      userInitiated: true,
-                    );
-                  },
-                  onLater: controller.dismissRestorePrompt,
-                ),
-                const SizedBox(height: 12),
-              ],
               _AccountCard(
                 authState: authState,
                 loading: controller.loading,
@@ -164,6 +264,7 @@ class _SettingsPageState extends State<SettingsPage> {
                 settings: settings,
                 loading: controller.loading,
                 onChanged: controller.updateSettings,
+                onManageAlbums: _openBackupAlbumPicker,
               ),
               const SizedBox(height: 12),
               _MaintenanceCard(
@@ -408,11 +509,13 @@ class _PolicyCard extends StatelessWidget {
     required this.settings,
     required this.loading,
     required this.onChanged,
+    required this.onManageAlbums,
   });
 
   final BackupSettings settings;
   final bool loading;
   final ValueChanged<BackupSettings> onChanged;
+  final Future<void> Function() onManageAlbums;
 
   @override
   Widget build(BuildContext context) {
@@ -479,6 +582,27 @@ class _PolicyCard extends StatelessWidget {
                   : (bool value) =>
                         onChanged(settings.copyWith(includeVideos: value)),
             ),
+            const SizedBox(height: 8),
+            ListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 6),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(10),
+              ),
+              tileColor: Theme.of(context).colorScheme.surfaceContainer,
+              leading: const Icon(Icons.photo_album_outlined),
+              title: const Text('Backup albums'),
+              subtitle: Text(
+                settings.selectedBackupAlbumIds.isEmpty
+                    ? 'None selected (backup scanner disabled)'
+                    : '${settings.selectedBackupAlbumIds.length} selected',
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: loading || !enabled
+                  ? null
+                  : () {
+                      unawaited(onManageAlbums());
+                    },
+            ),
           ],
         ),
       ),
@@ -535,59 +659,6 @@ class _MaintenanceCard extends StatelessWidget {
             Text(
               'Use metadata clear only for local reset/troubleshooting.',
               style: Theme.of(context).textTheme.bodySmall,
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _RestorePromptCard extends StatelessWidget {
-  const _RestorePromptCard({
-    required this.loading,
-    required this.onRestoreNow,
-    required this.onLater,
-  });
-
-  final bool loading;
-  final VoidCallback onRestoreNow;
-  final VoidCallback onLater;
-
-  @override
-  Widget build(BuildContext context) {
-    return _SettingsSectionCard(
-      color: Theme.of(context).colorScheme.tertiaryContainer,
-      child: Padding(
-        padding: const EdgeInsets.all(14),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: <Widget>[
-            Text(
-              'Restore Backup Status',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-            const SizedBox(height: 8),
-            const Text(
-              'Cloud backups were found while local status is empty. '
-              'You can restore backup markers now.',
-            ),
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton(
-                  onPressed: loading ? null : onRestoreNow,
-                  child: const Text('Restore now'),
-                ),
-                OutlinedButton(
-                  onPressed: loading ? null : onLater,
-                  child: const Text('Later'),
-                ),
-              ],
             ),
           ],
         ),

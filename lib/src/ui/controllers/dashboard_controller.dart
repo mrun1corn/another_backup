@@ -63,6 +63,8 @@ class DashboardController extends ChangeNotifier {
   DateTime? _lastSmartSyncAt;
   ConstraintHint? _activeConstraintHint;
   bool _constraintPromptDismissed = false;
+  bool _restorePromptAvailable = false;
+  bool _restorePromptDismissed = false;
   Future<void>? _smartSyncInFlight;
   int _lastMatchedBackedUp = 0;
   int _lastUploadedSucceeded = 0;
@@ -75,6 +77,14 @@ class DashboardController extends ChangeNotifier {
   bool _initialPermissionPromptAttempted = false;
   final Map<String, Future<Uint8List?>> _cloudPreviewFutures =
       <String, Future<Uint8List?>>{};
+  UploadJobState _jobState = const UploadJobState(
+    jobs: <UploadJob>[],
+    queued: 0,
+    uploading: 0,
+    succeeded: 0,
+    failed: 0,
+    paused: 0,
+  );
 
   SmartWorkflowState get workflowState => _workflowState;
   String get workflowSummary {
@@ -137,6 +147,7 @@ class DashboardController extends ChangeNotifier {
       _workflowState == SmartWorkflowState.deferredConstraints &&
       !_constraintPromptDismissed;
   ConstraintHint? get activeConstraintHint => _activeConstraintHint;
+  bool get shouldPromptRestore => _restorePromptAvailable && !_restorePromptDismissed;
 
   Future<void> initialize() async {
     _settings = await _services.settingsPolicyRepository.load();
@@ -153,12 +164,14 @@ class DashboardController extends ChangeNotifier {
 
     _services.backupCoordinator.setLogger(_log);
     _jobsSubscription = _services.uploadQueue.watchJobs().listen((UploadJobState state) {
+      _jobState = state;
       _scheduleVisibleStatusRefresh();
       _maybeUpdateLiveProgress(state);
       notifyListeners();
     });
     await _services.uploadQueue.initialize();
     await fetchAssets();
+    await refreshRestorePrompt();
 
     await _services.backgroundScheduler.initialize();
     if (_settings.autoBackupEnabled) {
@@ -173,7 +186,6 @@ class DashboardController extends ChangeNotifier {
       unawaited(maybeRunAutoSmartSync());
     }
 
-    _setUiStatus(UiStatusKind.info, 'Ready', notifyNow: false);
     notifyListeners();
   }
 
@@ -181,6 +193,7 @@ class DashboardController extends ChangeNotifier {
     await refreshAuthState();
     await refreshSettings();
     await _runDeltaAutoBackup(allowDeepFallback: false);
+    await refreshRestorePrompt();
     await maybeRunAutoSmartSync();
   }
 
@@ -296,6 +309,7 @@ class DashboardController extends ChangeNotifier {
         notifyNow: false,
       );
       await fetchAssets();
+      await refreshRestorePrompt();
     } on BackupPermissionException catch (error) {
       _workflowState = SmartWorkflowState.error;
       _syncProgress = SyncProgress(
@@ -766,6 +780,7 @@ class DashboardController extends ChangeNotifier {
       );
       await _services.uploadQueue.initialize();
       await fetchAssets();
+      await refreshRestorePrompt();
       return;
     }
     if (deepRan && delta.isNotEmpty) {
@@ -800,6 +815,39 @@ class DashboardController extends ChangeNotifier {
       );
     }
     return candidates;
+  }
+
+  Future<void> refreshRestorePrompt() async {
+    bool available = false;
+    if (_authState.isAuthorized) {
+      if (_jobState.jobs.isEmpty) {
+        try {
+          final List<TelegramSavedMessageDocument> remote = await _services
+              .telegramGateway
+              .listSavedMessageDocuments(limit: 1);
+          available = remote.isNotEmpty;
+        } catch (_) {
+          available = false;
+        }
+      }
+    }
+
+    _restorePromptAvailable = available;
+    if (!available) {
+      _restorePromptDismissed = false;
+    }
+    notifyListeners();
+  }
+
+  void dismissRestorePrompt() {
+    _restorePromptDismissed = true;
+    notifyListeners();
+  }
+
+  Future<void> runRestoreNow() async {
+    _restorePromptDismissed = true;
+    notifyListeners();
+    await maybeRunAutoSmartSync(force: true, userInitiated: true);
   }
 
   Future<bool> _deleteLocalSide(BackupItem item) async {

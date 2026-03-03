@@ -398,12 +398,14 @@ class BackupCoordinator {
       }
     }
 
-    final BackupSettings allMediaSettings = const BackupSettings(
+    final BackupSettings currentPolicy = await _settingsStore.loadSettings();
+    final BackupSettings allMediaSettings = BackupSettings(
       wifiOnly: true,
       requireCharging: true,
       autoBackupEnabled: false,
       includeVideos: true,
       includePhotos: true,
+      selectedBackupAlbumIds: currentPolicy.selectedBackupAlbumIds,
       consentAccepted: true,
       themePreference: ThemePreference.system,
     );
