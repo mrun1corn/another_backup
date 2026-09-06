@@ -11,7 +11,6 @@ import '../domain/models.dart';
 import 'controllers/dashboard_controller.dart';
 import 'controllers/settings_controller.dart';
 import 'settings_page.dart';
-import 'workflow_models.dart';
 import 'widgets/constraint_prompt_card.dart';
 import 'widgets/date_scrubber.dart';
 import 'widgets/status_banner.dart';
